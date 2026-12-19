@@ -14,6 +14,10 @@ pub trait FileLike: Sync + Send {
     fn read(&self, writer: VmWriter) -> Result<usize>;
     fn write(&self, reader: VmReader) -> Result<usize>;
 
+    fn seek(&self, _offset: isize, _whence: usize) -> Result<usize> {
+        Err(Error::new(Errno::ESPIPE))
+    }
+
     fn as_inode(&self) -> Option<Arc<dyn Inode>> {
         None
     }

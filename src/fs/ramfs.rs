@@ -1,144 +1,251 @@
+use super::{FileSystem, Inode, InodeMeta, InodeType};
+use crate::error::{Errno, Error, Result};
 use alloc::{
-    collections::btree_map::BTreeMap,
+    collections::BTreeMap,
     string::{String, ToString},
-    sync::Arc,
+    sync::{Arc, Weak},
     vec::Vec,
 };
 use ostd::{
     mm::{FallibleVmRead, FallibleVmWrite, VmReader, VmWriter},
-    sync::{Mutex, RwMutex},
+    sync::Mutex,
 };
 
-use crate::error::{Errno, Error, Result};
-use crate::fs::{Inode, InodeMeta, InodeType};
-
+// Serialize directory changes per mount, including cross-directory moves.
+// File I/O only locks the individual file.
 pub struct RamInode {
+    namespace: Arc<Mutex<()>>,
+    this: Weak<Self>,
+    parent: Mutex<Weak<Self>>,
     inner: Inner,
-    metadata: InodeMeta,
 }
-
+type Children = BTreeMap<String, Arc<RamInode>>;
 enum Inner {
     File(Mutex<Vec<u8>>),
-    Directory(RwMutex<BTreeMap<String, Arc<RamInode>>>),
+    Directory(Mutex<Children>),
+}
+
+fn validate(name: &str) -> Result<()> {
+    if name.len() > 255 {
+        return Err(Error::new(Errno::ENAMETOOLONG));
+    }
+    if matches!(name, "" | "." | "..") || name.contains(['/', '\0']) {
+        return Err(Error::new(Errno::EINVAL));
+    }
+    Ok(())
+}
+
+fn resize(buf: &mut Vec<u8>, len: usize) -> Result<()> {
+    if len > isize::MAX as usize {
+        return Err(Error::new(Errno::EFBIG));
+    }
+    buf.try_reserve(len.saturating_sub(buf.len()))
+        .map_err(|_| Error::new(Errno::ENOSPC))?;
+    buf.resize(len, 0);
+    Ok(())
 }
 
 impl RamInode {
-    fn new_file() -> Arc<Self> {
-        Arc::new(RamInode {
-            inner: Inner::File(Mutex::new(Vec::new())),
-            metadata: InodeMeta {
-                size: 0,
-                atime: core::time::Duration::new(0, 0),
-                mtime: core::time::Duration::new(0, 0),
-                ctime: core::time::Duration::new(0, 0),
-            },
+    fn new(namespace: Arc<Mutex<()>>, parent: Option<Weak<Self>>, inner: Inner) -> Arc<Self> {
+        Arc::new_cyclic(|this| Self {
+            namespace,
+            this: this.clone(),
+            parent: Mutex::new(parent.unwrap_or_else(|| this.clone())),
+            inner,
         })
     }
-
-    fn new_directory() -> Arc<Self> {
-        Arc::new(RamInode {
-            inner: Inner::Directory(RwMutex::new(BTreeMap::new())),
-            metadata: InodeMeta {
-                size: 0,
-                atime: core::time::Duration::new(0, 0),
-                mtime: core::time::Duration::new(0, 0),
-                ctime: core::time::Duration::new(0, 0),
-            },
-        })
+    fn dir(&self) -> Result<&Mutex<Children>> {
+        match &self.inner {
+            Inner::Directory(d) => Ok(d),
+            _ => Err(Error::new(Errno::ENOTDIR)),
+        }
+    }
+    // Called under the namespace lock. Open handles can outlive rmdir.
+    fn linked_dir(&self) -> Result<&Mutex<Children>> {
+        let children = self.dir()?;
+        if self.parent.lock().upgrade().is_none() {
+            return Err(Error::new(Errno::ENOENT));
+        }
+        Ok(children)
+    }
+    fn data(&self) -> Result<&Mutex<Vec<u8>>> {
+        match &self.inner {
+            Inner::File(f) => Ok(f),
+            _ => Err(Error::new(Errno::EISDIR)),
+        }
+    }
+    fn write(&self, offset: Option<usize>, mut reader: VmReader) -> Result<(usize, usize)> {
+        let mut data = self.data()?.lock();
+        let old = data.len();
+        let start = offset.unwrap_or(old);
+        if reader.remain() == 0 {
+            return Ok((0, start));
+        }
+        let end = start
+            .checked_add(reader.remain())
+            .ok_or(Error::new(Errno::EFBIG))?;
+        if end > old {
+            resize(&mut data, end)?
+        }
+        let n = reader
+            .read_fallible(&mut VmWriter::from(&mut data[start..end]))
+            .unwrap_or_else(|(_, n)| n);
+        if n == 0 {
+            data.truncate(old);
+            return Err(Error::new(Errno::EFAULT));
+        }
+        data.truncate(old.max(start + n));
+        Ok((n, start + n))
+    }
+    fn check_remove(&self, directory: bool) -> Result<()> {
+        match (&self.inner, directory) {
+            (Inner::Directory(_), false) => Err(Error::new(Errno::EISDIR)),
+            (Inner::File(_), true) => Err(Error::new(Errno::ENOTDIR)),
+            (Inner::Directory(d), true) if !d.lock().is_empty() => {
+                Err(Error::new(Errno::ENOTEMPTY))
+            }
+            _ => Ok(()),
+        }
     }
 }
 
 impl Inode for RamInode {
-    fn read_at(&self, offset: usize, mut writer: ostd::mm::VmWriter) -> Result<usize> {
-        let Inner::File(data) = &self.inner else {
-            return Err(Error::new(Errno::EISDIR));
-        };
-
-        let data = data.lock();
-        if offset >= data.len() {
+    fn read_at(&self, offset: usize, mut writer: VmWriter) -> Result<usize> {
+        let data = self.data()?.lock();
+        if offset >= data.len() || writer.avail() == 0 {
             return Ok(0);
         }
-
-        let read_len = core::cmp::min(data.len() - offset, writer.avail());
+        let n = writer.avail().min(data.len() - offset);
         writer
-            .write_fallible(&mut VmReader::from(
-                &(*data.as_slice())[offset..offset + read_len],
-            ))
-            .unwrap();
-        Ok(read_len)
+            .write_fallible(&mut VmReader::from(&data[offset..offset + n]))
+            .or_else(|(_, n)| {
+                if n > 0 {
+                    Ok(n)
+                } else {
+                    Err(Error::new(Errno::EFAULT))
+                }
+            })
     }
-
-    fn write_at(&self, offset: usize, mut reader: ostd::mm::VmReader) -> Result<usize> {
-        let Inner::File(data) = &self.inner else {
-            return Err(Error::new(Errno::EISDIR));
-        };
-
-        let mut data = data.lock();
-        if offset > data.len() {
-            // Fill the gap with zeros
-            data.resize(offset, 0);
-        }
-
-        // Expand the data vector if necessary
-        if offset + reader.remain() > data.len() {
-            data.resize(offset + reader.remain(), 0);
-        }
-
-        let write_len = core::cmp::min(data.len() - offset, reader.remain());
-        reader
-            .read_fallible(&mut VmWriter::from(
-                &mut (*data.as_mut_slice())[offset..offset + write_len],
-            ))
-            .unwrap();
-        Ok(write_len)
+    fn write_at(&self, offset: usize, reader: VmReader) -> Result<usize> {
+        Ok(self.write(Some(offset), reader)?.0)
     }
-
+    fn append(&self, reader: VmReader) -> Result<(usize, usize)> {
+        self.write(None, reader)
+    }
+    fn truncate(&self, len: usize) -> Result<()> {
+        resize(&mut self.data()?.lock(), len)
+    }
     fn size(&self) -> usize {
         match &self.inner {
-            Inner::File(data) => data.lock().len(),
-            Inner::Directory(_) => 12,
+            Inner::File(f) => f.lock().len(),
+            Inner::Directory(_) => 0,
         }
     }
-
-    fn metadata(&self) -> &InodeMeta {
-        &self.metadata
+    fn metadata(&self) -> InodeMeta {
+        InodeMeta {
+            size: self.size(),
+            ..Default::default()
+        }
     }
-
     fn lookup(&self, name: &str) -> Result<Arc<dyn Inode>> {
-        let Inner::Directory(ref entries) = self.inner else {
-            return Err(Error::new(Errno::ENOTDIR));
+        let _guard = self.namespace.lock();
+        let dir = self.dir()?;
+        let found = match name {
+            "." => self.this.upgrade(),
+            ".." => self.parent.lock().upgrade(),
+            _ => {
+                validate(name)?;
+                dir.lock().get(name).cloned()
+            }
         };
-
-        let entries = entries.read();
-        let inode = entries.get(name).ok_or(Error::new(Errno::ENOENT))?;
-
-        Ok(inode.clone())
+        Ok(found.ok_or(Error::new(Errno::ENOENT))?)
     }
-
-    fn create(&self, name: &str, type_: InodeType) -> Result<Arc<dyn Inode>> {
-        let Inner::Directory(ref entries) = self.inner else {
-            return Err(Error::new(Errno::ENOTDIR));
-        };
-
-        let inode = match type_ {
-            InodeType::File => RamInode::new_file(),
-            InodeType::Directory => RamInode::new_directory(),
-            InodeType::SymbolLink => return Err(Error::new(Errno::ENOSYS)),
-        };
-
-        entries.write().insert(name.to_string(), inode.clone());
-
-        Ok(inode)
+    fn entries(&self) -> Result<Vec<(String, InodeType)>> {
+        let _guard = self.namespace.lock();
+        Ok(self
+            .dir()?
+            .lock()
+            .iter()
+            .map(|(name, node)| (name.clone(), node.typ()))
+            .collect())
     }
-
+    fn create(&self, name: &str, typ: InodeType) -> Result<Arc<dyn Inode>> {
+        validate(name)?;
+        let _guard = self.namespace.lock();
+        let mut dir = self.linked_dir()?.lock();
+        if dir.contains_key(name) {
+            return Err(Error::new(Errno::EEXIST));
+        }
+        let inner = match typ {
+            InodeType::File => Inner::File(Mutex::new(Vec::new())),
+            InodeType::Directory => Inner::Directory(Mutex::new(BTreeMap::new())),
+            _ => return Err(Error::new(Errno::ENOSYS)),
+        };
+        let node = Self::new(self.namespace.clone(), Some(self.this.clone()), inner);
+        dir.insert(name.to_string(), node.clone());
+        Ok(node)
+    }
+    fn unlink(&self, name: &str, directory: bool) -> Result<()> {
+        validate(name)?;
+        let _guard = self.namespace.lock();
+        let mut dir = self.linked_dir()?.lock();
+        dir.get(name)
+            .ok_or(Error::new(Errno::ENOENT))?
+            .check_remove(directory)?;
+        if let Some(removed) = dir.remove(name) {
+            *removed.parent.lock() = Weak::new();
+        }
+        Ok(())
+    }
+    fn rename(&self, name: &str, dest: Arc<dyn Inode>, new: &str) -> Result<()> {
+        validate(name)?;
+        validate(new)?;
+        let dest = (&*dest as &dyn core::any::Any)
+            .downcast_ref::<Self>()
+            .ok_or(Error::new(Errno::EXDEV))?;
+        if !Arc::ptr_eq(&self.namespace, &dest.namespace) {
+            return Err(Error::new(Errno::EXDEV));
+        }
+        let _guard = self.namespace.lock();
+        let src = self.dir()?;
+        let dst = dest.linked_dir()?;
+        let node = src
+            .lock()
+            .get(name)
+            .cloned()
+            .ok_or(Error::new(Errno::ENOENT))?;
+        if core::ptr::eq(self, dest) && name == new {
+            return Ok(());
+        }
+        if node.typ() == InodeType::Directory {
+            let mut cursor = dest.this.upgrade();
+            while let Some(dir) = cursor {
+                if Arc::ptr_eq(&node, &dir) {
+                    return Err(Error::new(Errno::EINVAL));
+                }
+                let parent = dir.parent.lock().clone();
+                if parent.ptr_eq(&dir.this) {
+                    break;
+                }
+                cursor = parent.upgrade();
+            }
+        }
+        if let Some(old) = dst.lock().get(new) {
+            old.check_remove(node.typ() == InodeType::Directory)?
+        }
+        src.lock().remove(name);
+        *node.parent.lock() = dest.this.clone();
+        if let Some(replaced) = dst.lock().insert(new.to_string(), node) {
+            *replaced.parent.lock() = Weak::new();
+        }
+        Ok(())
+    }
     fn read_link(&self) -> Result<String> {
-        Err(Error::new(Errno::ENOSYS))
+        Err(Error::new(Errno::EINVAL))
     }
-
-    fn write_link(&self, _target: &str) -> Result<()> {
-        Err(Error::new(Errno::ENOSYS))
+    fn write_link(&self, _: &str) -> Result<()> {
+        Err(Error::new(Errno::EINVAL))
     }
-
     fn typ(&self) -> InodeType {
         match &self.inner {
             Inner::Directory(_) => InodeType::Directory,
@@ -146,24 +253,24 @@ impl Inode for RamInode {
         }
     }
 }
-
 pub struct RamFS {
     root: Arc<RamInode>,
 }
-
 impl RamFS {
     pub fn new() -> Self {
-        RamFS {
-            root: RamInode::new_directory(),
+        Self {
+            root: RamInode::new(
+                Arc::new(Mutex::new(())),
+                None,
+                Inner::Directory(Mutex::new(BTreeMap::new())),
+            ),
         }
     }
 }
-
-impl crate::fs::FileSystem for RamFS {
+impl FileSystem for RamFS {
     fn name(&self) -> &str {
         "ramfs"
     }
-
     fn root_inode(&self) -> Arc<dyn Inode> {
         self.root.clone()
     }

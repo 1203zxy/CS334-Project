@@ -43,7 +43,7 @@ pub fn sys_execve(path: Vaddr, argv: Vaddr, envp: Vaddr, process: &Arc<Process>,
     let env = vector(&space, envp)?;
     if let Some(relative) = name.strip_prefix("/ext2/") {
         let root = crate::fs::EXT2_FS.get().ok_or_else(|| Error::new(Errno::ENODEV))?.root_inode();
-        let node = PathString::new(relative.into()).lookup(root.as_ref())?;
+        let node = PathString::new(relative.into()).lookup(root)?;
         if node.size() == 0 || node.size() > 12 * 4096 { return Err(Error::new(Errno::ENOEXEC)); }
         let mut raw = vec![0; node.size()];
         if node.read_at(0, VmWriter::from(raw.as_mut_slice()).to_fallible())? != raw.len() {
@@ -53,5 +53,6 @@ pub fn sys_execve(path: Vaddr, argv: Vaddr, envp: Vaddr, process: &Arc<Process>,
     } else {
         *context = process.exec(crate::progs::lookup_progs(name)?, &path, &args, &env)?;
     }
+    process.file_table().close_on_exec();
     Ok(SyscallReturn(0))
 }

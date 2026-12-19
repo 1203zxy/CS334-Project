@@ -183,8 +183,8 @@ impl super::super::Inode for Inode {
         Err(Error::new(Errno::EROFS))
     }
 
-    fn metadata(&self) -> &crate::fs::InodeMeta {
-        &self.meta
+    fn metadata(&self) -> crate::fs::InodeMeta {
+        self.meta
     }
 
     fn size(&self) -> usize {

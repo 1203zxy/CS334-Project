@@ -5,9 +5,10 @@ mod file;
 pub mod file_table;
 pub mod pipe;
 pub mod ramfs;
+mod regression;
 pub mod util;
 
-use crate::error::Result;
+use crate::error::{Errno, Error, Result};
 use core::{ffi::CStr, time::Duration};
 
 use alloc::{boxed::Box, string::String, sync::Arc};
@@ -23,6 +24,14 @@ pub static ROOT: Once<Box<dyn FileSystem>> = Once::new();
 pub static EXT2_FS: Once<Arc<dyn FileSystem>> = Once::new();
 
 pub fn init() {
+    if ostd::boot::boot_info()
+        .kernel_cmdline
+        .split_ascii_whitespace()
+        .any(|arg| arg == "fs.regression=1")
+    {
+        regression::run().expect("RamFS regression");
+        early_println!("RamFS regression passed");
+    }
     ROOT.call_once(|| {
         let ramfs = ramfs::RamFS::new();
         Box::new(ramfs) as Box<dyn FileSystem>
@@ -42,7 +51,23 @@ pub trait FileSystem: Send + Sync {
     fn root_inode(&self) -> Arc<dyn Inode>;
 }
 
-pub trait Inode: Send + Sync {
+pub trait Inode: Send + Sync + core::any::Any {
+    fn truncate(&self, _len: usize) -> Result<()> {
+        Err(Error::new(Errno::EROFS))
+    }
+    fn unlink(&self, _name: &str, _directory: bool) -> Result<()> {
+        Err(Error::new(Errno::EROFS))
+    }
+    fn rename(&self, _name: &str, _dest: Arc<dyn Inode>, _new: &str) -> Result<()> {
+        Err(Error::new(Errno::EROFS))
+    }
+    fn entries(&self) -> Result<alloc::vec::Vec<(String, InodeType)>> {
+        Err(Error::new(Errno::ENOSYS))
+    }
+    fn append(&self, _reader: VmReader) -> Result<(usize, usize)> {
+        Err(Error::new(Errno::EROFS))
+    }
+
     fn lookup(&self, name: &str) -> Result<Arc<dyn Inode>>;
     fn create(&self, name: &str, type_: InodeType) -> Result<Arc<dyn Inode>>;
 
@@ -51,7 +76,7 @@ pub trait Inode: Send + Sync {
 
     fn read_at(&self, offset: usize, writer: VmWriter) -> Result<usize>;
     fn write_at(&self, offset: usize, reader: VmReader) -> Result<usize>;
-    fn metadata(&self) -> &InodeMeta;
+    fn metadata(&self) -> InodeMeta;
     fn size(&self) -> usize;
 
     fn typ(&self) -> InodeType;
@@ -64,9 +89,10 @@ pub enum InodeType {
     SymbolLink,
 }
 
+#[derive(Clone, Copy, Default)]
 pub struct InodeMeta {
     /// File size
-    size: usize,
+    pub size: usize,
     /// Last access time
     atime: Duration,
     /// Last modification time

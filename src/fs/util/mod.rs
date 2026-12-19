@@ -1,132 +1,122 @@
 pub mod sector_ptr;
-
+use super::{FileLike, Inode, InodeType};
+use crate::error::{Errno, Error, Result};
 use alloc::{string::String, sync::Arc};
-
-use crate::error::Result;
-use crate::fs::{FileLike, Inode, InodeType};
 
 pub struct FileInode {
     inode: Arc<dyn Inode>,
     position: ostd::sync::Mutex<usize>,
+    readable: bool,
+    writable: bool,
+    append: bool,
 }
-
 impl FileInode {
-    pub fn new(inode: Arc<dyn Inode>) -> Self {
-        Self { inode, position: ostd::sync::Mutex::new(0) }
+    pub fn open(inode: Arc<dyn Inode>, readable: bool, writable: bool, append: bool) -> Self {
+        Self {
+            inode,
+            position: ostd::sync::Mutex::new(0),
+            readable,
+            writable,
+            append,
+        }
     }
 }
-
 impl FileLike for FileInode {
-    fn read(&self, writer: ostd::mm::VmWriter) -> crate::error::Result<usize> {
-        let mut position = self.position.lock();
-        let length = self.inode.read_at(*position, writer)?;
-        *position += length;
-        Ok(length)
+    fn read(&self, writer: ostd::mm::VmWriter) -> Result<usize> {
+        if !self.readable {
+            return Err(Error::new(Errno::EBADF));
+        }
+        let mut pos = self.position.lock();
+        let n = self.inode.read_at(*pos, writer)?;
+        *pos += n;
+        Ok(n)
     }
-
-    fn write(&self, reader: ostd::mm::VmReader) -> crate::error::Result<usize> {
-        let mut position = self.position.lock();
-        let length = self.inode.write_at(*position, reader)?;
-        *position += length;
-        Ok(length)
+    fn write(&self, reader: ostd::mm::VmReader) -> Result<usize> {
+        if !self.writable {
+            return Err(Error::new(Errno::EBADF));
+        }
+        let mut pos = self.position.lock();
+        if self.append {
+            let (n, end) = self.inode.append(reader)?;
+            if n > 0 {
+                *pos = end
+            }
+            return Ok(n);
+        }
+        let n = self.inode.write_at(*pos, reader)?;
+        *pos += n;
+        Ok(n)
     }
-
+    fn seek(&self, offset: isize, whence: usize) -> Result<usize> {
+        let mut pos = self.position.lock();
+        let base = match whence {
+            0 => 0,
+            1 => *pos,
+            2 => self.inode.size(),
+            _ => return Err(Error::new(Errno::EINVAL)),
+        };
+        *pos = base
+            .checked_add_signed(offset)
+            .filter(|&p| p <= isize::MAX as usize)
+            .ok_or(Error::new(Errno::EINVAL))?;
+        Ok(*pos)
+    }
     fn as_inode(&self) -> Option<Arc<dyn Inode>> {
         Some(self.inode.clone())
     }
 }
 
-#[derive(Debug)]
-pub struct PathString {
-    inner: String,
-    location: usize,
-}
-
+pub struct PathString(String);
 impl PathString {
-    pub fn new(mut s: String) -> Self {
-        while s.starts_with('/') {
-            s.remove(0);
-        }
-
-        while s.ends_with('/') {
-            s.pop();
-        }
-
-        Self {
-            inner: s,
-            location: 0,
-        }
+    pub fn new(path: String) -> Self {
+        Self(path)
     }
-
-    pub fn lookup<'a>(&mut self, start: &'a dyn Inode) -> Result<Arc<dyn Inode>> {
-        let mut current = if self.peek().is_none() {
-            return Ok(start.lookup("")?);
-        } else {
-            start.lookup(&self.next().unwrap())?
-        };
-
-        while let Some(name) = self.next() {
-            let next_inode = current.lookup(&name)?;
-            current = next_inode;
+    fn validate(&self) -> Result<()> {
+        if self.0.is_empty() {
+            return Err(Error::new(Errno::ENOENT));
         }
-        Ok(current)
+        if self.0.len() >= 4096 || self.0.split('/').any(|s| s.len() > 255) {
+            return Err(Error::new(Errno::ENAMETOOLONG));
+        }
+        Ok(())
     }
-
-    pub fn create<'a>(&mut self, start: &'a dyn Inode, type_: InodeType) -> Result<Arc<dyn Inode>> {
-        let mut last_name = String::new();
-        let mut current = start;
-        let mut next_inode;
-        while let Some(name) = self.next() {
-            if self.peek().is_none() {
-                last_name = name;
-                break;
+    fn walk(mut node: Arc<dyn Inode>, path: &str) -> Result<Arc<dyn Inode>> {
+        for name in path.split('/').filter(|s| !s.is_empty()) {
+            if node.typ() != InodeType::Directory {
+                return Err(Error::new(Errno::ENOTDIR));
             }
-            next_inode = current.lookup(&name)?;
-            current = next_inode.as_ref();
+            if name != "." {
+                node = node.lookup(name)?;
+            }
         }
-
-        let new_inode = current.create(&last_name, type_)?;
-        Ok(new_inode)
+        Ok(node)
     }
-
-    pub fn is_empty(&self) -> bool {
-        self.inner.is_empty()
+    pub fn lookup(&self, start: Arc<dyn Inode>) -> Result<Arc<dyn Inode>> {
+        self.validate()?;
+        let node = Self::walk(start, &self.0)?;
+        if self.0.ends_with('/') && node.typ() != InodeType::Directory {
+            return Err(Error::new(Errno::ENOTDIR));
+        }
+        Ok(node)
     }
-
-    pub fn peek(&self) -> Option<String> {
-        if self.location >= self.inner.len() {
-            return None;
+    pub fn parent(&self, start: Arc<dyn Inode>) -> Result<(Arc<dyn Inode>, &str)> {
+        self.validate()?;
+        let path = self.0.trim_end_matches('/');
+        let (prefix, name) = path.rsplit_once('/').unwrap_or(("", path));
+        if name.is_empty() {
+            return Err(Error::new(Errno::EBUSY));
         }
-        let bytes = self.inner.as_bytes();
-        let mut next_location = self.location;
-        while next_location < bytes.len() && bytes[next_location] != b'/' {
-            next_location += 1;
+        let parent = Self::walk(start, prefix)?;
+        if parent.typ() != InodeType::Directory {
+            return Err(Error::new(Errno::ENOTDIR));
         }
-        let part = String::from(&self.inner[self.location..next_location]);
-        Some(part)
+        Ok((parent, name))
     }
-}
-
-impl Iterator for PathString {
-    type Item = String;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.location >= self.inner.len() {
-            return None;
+    pub fn create(&self, start: Arc<dyn Inode>, typ: InodeType) -> Result<Arc<dyn Inode>> {
+        if self.0.ends_with('/') && typ != InodeType::Directory {
+            return Err(Error::new(Errno::EISDIR));
         }
-        let bytes = self.inner.as_bytes();
-        let mut next_location = self.location;
-        while next_location < bytes.len() && bytes[next_location] != b'/' {
-            next_location += 1;
-        }
-        let part = String::from(&self.inner[self.location..next_location]);
-        self.location = next_location + 1; // Skip the '/'
-        Some(part)
-    }
-}
-
-impl From<String> for PathString {
-    fn from(s: String) -> Self {
-        PathString::new(s)
+        let (parent, name) = self.parent(start)?;
+        parent.create(name, typ)
     }
 }
