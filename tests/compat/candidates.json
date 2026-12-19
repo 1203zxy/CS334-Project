@@ -1,0 +1,89 @@
+{
+  "schema": 1,
+  "cases": [
+    {
+      "source": "course-original",
+      "source_file": "tests/compat/course.c",
+      "test": "fd-sync",
+      "variant": "original_course",
+      "prerequisites": "真实 ext4",
+      "identity": "uid=1000 gid=1000",
+      "asserts": "open/write/dup 共用偏移、fsync、rename、unlink",
+      "timeout_seconds": 10,
+      "linux_baseline": "not_run",
+      "starter_expected": "not_implemented"
+    },
+    {
+      "source": "course-original",
+      "source_file": "tests/compat/course.c",
+      "test": "record-lock",
+      "variant": "original_course",
+      "prerequisites": "fork、waitpid、fcntl、ext4",
+      "identity": "uid=1000 gid=1000",
+      "asserts": "父子进程记录锁冲突",
+      "timeout_seconds": 10,
+      "linux_baseline": "not_run",
+      "starter_expected": "not_implemented"
+    },
+    {
+      "source": "course-original",
+      "source_file": "tests/compat/course.c",
+      "test": "exec-wait",
+      "variant": "original_course",
+      "prerequisites": "静态 ELF、/opt/final/bin/course",
+      "identity": "uid=1000 gid=1000",
+      "asserts": "进程继承身份、exec 参数环境、自然退出及回收",
+      "timeout_seconds": 10,
+      "linux_baseline": "not_run",
+      "starter_expected": "not_implemented"
+    },
+    {
+      "source": "course-original",
+      "source_file": "tests/compat/course.c",
+      "test": "mprotect-sigsegv",
+      "variant": "original_course",
+      "prerequisites": "mmap、mprotect、fork、waitpid、SIGSEGV",
+      "identity": "uid=1000 gid=1000",
+      "asserts": "只读页写入触发信号；保留原值",
+      "timeout_seconds": 10,
+      "linux_baseline": "not_run",
+      "starter_expected": "not_implemented"
+    },
+    {
+      "source": "course-original",
+      "source_file": "tests/compat/course.c",
+      "test": "identity",
+      "variant": "original_course",
+      "prerequisites": "UID/GID=1000、root:root 0600 文件",
+      "identity": "uid=1000 gid=1000",
+      "asserts": "身份继承、普通用户提升身份失败、越权读取失败",
+      "timeout_seconds": 10,
+      "linux_baseline": "not_run",
+      "starter_expected": "not_implemented"
+    },
+    {
+      "source": "course-original",
+      "source_file": "tests/compat/course.c",
+      "test": "futex-private",
+      "variant": "original_course",
+      "prerequisites": "FUTEX_WAIT_PRIVATE 与 FUTEX_WAKE_PRIVATE",
+      "identity": "uid=1000 gid=1000",
+      "asserts": "值不同返回 EAGAIN，零等待者唤醒返回 0",
+      "timeout_seconds": 10,
+      "linux_baseline": "not_run",
+      "starter_expected": "not_implemented"
+    },
+    {
+      "source": "course-original",
+      "source_file": "tests/compat/course.c",
+      "test": "tcp-epoll",
+      "variant": "original_course",
+      "prerequisites": "AF_INET / loopback、accept4、epoll，不依赖 eventfd",
+      "identity": "uid=1000 gid=1000",
+      "asserts": "TCP 数据及就绪事件",
+      "timeout_seconds": 10,
+      "linux_baseline": "not_run",
+      "starter_expected": "not_implemented"
+    }
+  ]
+}

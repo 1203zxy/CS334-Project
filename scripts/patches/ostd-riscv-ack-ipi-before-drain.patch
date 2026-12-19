@@ -1,0 +1,29 @@
+--- a/ostd/src/arch/riscv/irq/mod.rs
++++ b/ostd/src/arch/riscv/irq/mod.rs
+@@ -57,11 +57,8 @@
+                     *interrupt_source_on_chip,
+                 );
+             }
+-            InterruptSource::Software => {
+-                // SAFETY: We have already handled the IPI. So clearing the
+-                // software interrupt pending bit is safe.
+-                unsafe { riscv::register::sip::clear_ssoft() };
+-            }
++            // The trap entry acknowledges software IRQs before draining the queue.
++            InterruptSource::Software => {}
+         }
+     }
+ }
+--- a/ostd/src/arch/riscv/trap/mod.rs
++++ b/ostd/src/arch/riscv/trap/mod.rs
+@@ -121,6 +121,10 @@
+             }
+         }
+         Interrupt::SupervisorSoft => {
++            // SAFETY: This is the current hart's software IRQ, entered with IRQs disabled.
++            // Clear SSIP before draining the queue. An IPI sent after the drain
++            // must remain pending; acknowledging at the end can erase it.
++            unsafe { riscv::register::sip::clear_ssoft() };
+             let ipi_irq_num = super::irq::ipi::IPI_IRQ.get().unwrap().num();
+             call_irq_callback_functions(
+                 trap_frame,

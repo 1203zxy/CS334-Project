@@ -1,0 +1,4 @@
+libc6-riscv64-cross	2.39-0ubuntu8cross1	cross-toolchain-base	68ubuntu5
+libgcc-13-dev-riscv64-cross	13.3.0-6ubuntu2~24.04.1cross1	gcc-13-cross	14ubuntu4.4
+libgcc-s1-riscv64-cross	14.2.0-4ubuntu2~24.04.1cross1	gcc-14-cross	4ubuntu3.3
+libgcc1-riscv64-cross		libgcc1-riscv64-cross	

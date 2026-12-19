@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "binaries": {
+    "bin/sqlite3": "d2566f565da179db55ffbc35dd30b0794ee5d327b2e91c5b21c8a382f033ae1a",
+    "bin/nginx": "27b8f747606322e99e9c5981c83a0c31bf084093ce3c94e4725ebb5cc04d0c8a",
+    "bin/busybox": "8a4d0fdff0ece12cbb66a14056dceffa5502d31aa4ccd599f2e526ee93303691",
+    "bin/speedtest1": "c2fc3f125452455f7391e3d6f842a45fea3e91a0b6564f44e0acf70eada5c418"
+  }
+}

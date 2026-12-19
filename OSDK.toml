@@ -1,0 +1,8 @@
+# OSDK 0.19.0 source is pinned in scripts/prepare.sh.
+# scripts/build.sh uses the reviewed OSDK base-crate template and linker flags
+# directly so that it builds the checked-in Cargo.lock with --locked.
+[boot]
+method = "qemu-direct"
+
+[qemu]
+path = "qemu-system-riscv64"

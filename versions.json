@@ -1,0 +1,209 @@
+{
+  "schema": 1,
+  "ostd": {
+    "version": "0.19.0",
+    "commit": "c4b7ed575b7b32773475b194d2ad41fb6d03765b",
+    "url": "https://codeload.github.com/asterinas/asterinas/tar.gz/v0.19.0",
+    "sha256": "a65f74eadd2ed5ca921e47be25f55ad83607b220bff22e2f6ba69c2e30fea611"
+  },
+  "rust": {
+    "toolchain": "nightly-2026-07-21",
+    "commit": "87e5904f5"
+  },
+  "gcc": {
+    "package": "gcc-13-riscv64-linux-gnu",
+    "version": "13.3.0-6ubuntu2~24.04.1",
+    "probe_flags": [
+      "-Wall",
+      "-Wextra",
+      "-O2",
+      "-march=rv64gc",
+      "-mabi=lp64d",
+      "-Wl,--build-id=none"
+    ],
+    "compat_flags": [
+      "-Wall",
+      "-Wextra",
+      "-Werror",
+      "-O2",
+      "-static",
+      "-pthread"
+    ],
+    "sha256": "0c2a199ea3ae14d39b008fd4080d4b18d675b07daa17976c7d9755e8ea67310b",
+    "dpkg_version": "13.3.0-6ubuntu2~24.04.1cross1"
+  },
+  "glibc": {
+    "version": "2.39",
+    "package": "libc6-riscv64-cross",
+    "package_version": "2.39-0ubuntu8cross1",
+    "runtime": {
+      "gnu/ld-linux-riscv64-lp64d.so.1": "f5671b28c10dc386bfbcfc95582264fc6cba04258774c2d6a2288b7d059ed470",
+      "gnu/ld-musl-riscv64.so.1": "3e1248607b96de37ddd3b7cd17cd7a50761113cab81f6a4ac25c4b4c61986bc8",
+      "gnu/libc.so.6": "73f29732eec28317dbae63349c0a52f183fd8c1a5ff863cb8a947f6bebe8a88f",
+      "gnu/libgcc_s.so.1": "e217643d8315bddf37281cc8bf048ceaf39ad25fd82521a47876164010f05372",
+      "gnu/libm.so.6": "75508d0ae51d3c4690e5ce1ceb21c2f8325527fbb8ab0a26e9a89ee754bb0bce"
+    }
+  },
+  "qemu": {
+    "package": "qemu-system-misc",
+    "version": "1:8.2.2+ds-0ubuntu1.18",
+    "firmware_version": "OpenSBI v1.3",
+    "firmware_path": "/usr/share/qemu/opensbi-riscv64-generic-fw_dynamic.bin",
+    "machine": "virt,aia=none",
+    "acceleration": "tcg,thread=multi",
+    "cpus": 2,
+    "default_memory": "256M",
+    "benchmark_sqlite_memory": "512M",
+    "reference_memory": "768M",
+    "disk": {
+      "format": "raw",
+      "cache": "writeback",
+      "ext4_block_bytes": 4096,
+      "benchmark_sqlite_mib": 96
+    },
+    "network": {
+      "guest": "192.0.2.2",
+      "host": "192.0.2.1",
+      "prefix": 30,
+      "guest_mac": "02:00:00:00:05:02",
+      "host_mac": "02:00:00:00:05:01"
+    },
+    "sha256": "49b77f94862a9ae0e6e31d031a31cce9a668d647b5e827d706bf1e9951e96710",
+    "firmware_sha256": "171a91cceeb419d5cf238008c77641a13c4783d2540fec9294b1ba969bfa095d",
+    "firmware_package": "qemu-system-data"
+  },
+  "sqlite": {
+    "version": "3.54.1",
+    "url": "https://sqlite.org/2026/sqlite-autoconf-3540100.tar.gz",
+    "sha256": "926ef8d3eab93fbf6e06011901273eec076b25594a4e1cdadd50c987f4f6d64e",
+    "program_sha256": "d2566f565da179db55ffbc35dd30b0794ee5d327b2e91c5b21c8a382f033ae1a",
+    "speedtest": {
+      "url": "https://raw.githubusercontent.com/sqlite/sqlite/version-3.54.1/test/speedtest1.c",
+      "source_sha256": "bcb4a3123b60db648e748837f5c46092e23a3b35d970f7da5e62c42809f18185",
+      "program_sha256": "c2fc3f125452455f7391e3d6f842a45fea3e91a0b6564f44e0acf70eada5c418",
+      "compiler_options": [
+        "-O2",
+        "-static",
+        "-pthread",
+        "-Wl,--build-id=none",
+        "-DSQLITE_THREADSAFE=0"
+      ],
+      "arguments": [
+        "--size",
+        "1",
+        "--testset",
+        "main",
+        "--verify",
+        "--journal",
+        "delete",
+        "--cachesize",
+        "256"
+      ],
+      "synchronous": "FULL (SQLite 3.54.1 default)",
+      "verify": "Verification Hash: 111130 1e792c9db61996c477b8ab5ce2d690052e8dae74824a430a"
+    }
+  },
+  "nginx": {
+    "version": "1.30.8",
+    "url": "https://nginx.org/download/nginx-1.30.8.tar.gz",
+    "sha256": "f867314ada32e717b949930859656c48a72dc6657aec598db58af2f98a40e1c1",
+    "program_sha256": "27b8f747606322e99e9c5981c83a0c31bf084093ce3c94e4725ebb5cc04d0c8a",
+    "fixtures": {
+      "nginx.conf": "d4c37eba81e981c8129861f020c819f814fc6accee221dfcf2c12ec058517377",
+      "nginx-body.txt": "771a4375b0e961d88cde8c889ae0d462a1e4fb3e7cbb9b1f8b8531357f2b1b62"
+    },
+    "port": 8080,
+    "path": "/nginx-body.txt",
+    "client_timeout_seconds": 8,
+    "quick": {
+      "requests": 240,
+      "concurrency": 8,
+      "keepalive": true,
+      "warmup_requests": 0,
+      "deadline_seconds": 40
+    },
+    "formal": {
+      "requests": 32000,
+      "concurrency": 8,
+      "keepalive": true,
+      "warmup_requests": 2400,
+      "deadline_seconds": 270
+    }
+  },
+  "apachebench": {
+    "package": "apache2-utils",
+    "version": "2.4.58-1ubuntu8.20",
+    "tool_banner": "This is ApacheBench, Version 2.3 <$Revision: 1903618 $>",
+    "sha256": "e7a2615492263cc006ff3c01ef54a40e35e52f3ecbbcb25fbbd73f5ee637d2f7",
+    "libraries": {
+      "libapr-1.so.0": {
+        "package": "libapr1t64",
+        "version": "1.7.2-3.1ubuntu0.1",
+        "sha256": "34bd30bbe54a914896562200f135eed43fe8f7f801222816875cb780306d57f1"
+      },
+      "libaprutil-1.so.0": {
+        "package": "libaprutil1t64",
+        "version": "1.6.3-1.1ubuntu7.1",
+        "sha256": "28356fe0a14656e7ff8bce80f18343df0a0a55450775027cd7fa643e858078f3"
+      }
+    },
+    "source_repository": "Ubuntu 24.04 noble-updates, signed APT package index"
+  },
+  "linux_reference": {
+    "release": "3.23.8",
+    "architecture": "riscv64",
+    "kernel_release": "6.18.60-0-lts",
+    "image_sha256": "af4d457b1267b175220a6e8d8cca66f3b03ab5e76a62576639a9495f9e42ad15",
+    "initramfs_sha256": "a90777072c0a5cc94d5aa22ccf7f73883e46b19abe643f8c58f1de4d61028cae",
+    "rootfs": {
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.23/releases/riscv64/alpine-minirootfs-3.23.8-riscv64.tar.gz",
+      "sha256": "8d811b1aff11a6e40433c219142e06496a4f92dd06d86eefca58f62602ce3f24"
+    },
+    "boot_archive": {
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.23/releases/riscv64/alpine-uboot-3.23.8-riscv64.tar.gz",
+      "sha256": "cd96d0249297ad9ae5a5b840183af8dc3c4c5107d646b020f3790a446346a0bf",
+      "modloop_sha256": "10841ccad8ff8ee2335a3f019a9554515453ab43df21400a1a41ecc0ec3df7fa",
+      "compressed_kernel_sha256": "6867407fc343efbb3a545c76651bffe8c059338bcaa26a08ded5fbfa9a9018df"
+    },
+    "modules": [
+      "virtio_mmio",
+      "virtio_blk",
+      "ext4"
+    ],
+    "command_line": "console=ttyS0 no4lvl panic=-1",
+    "mount": {
+      "ext4": "nosuid",
+      "ramfs": "tmpfs,mode=1777"
+    },
+    "usual_uid": 1000,
+    "usual_gid": 1000
+  },
+  "benchmark": {
+    "repeats": 5,
+    "clock_nginx": "ApacheBench monotonic wall clock and independent Python monotonic wall clock",
+    "clock_sqlite": "speedtest1 SQLite VFS clock and independent Python monotonic wall clock",
+    "sqlite_ext4_tracing": "strace -qq -f -yy -e trace=fsync,fdatasync",
+    "strace_sha256": "28f957c227012de0b18d1bd7fff2d396cb693ea60ed8013be68de071e84b5001"
+  },
+  "compat": {
+    "manifest_sha256": "6f4ea8c7d7414d3176925483dbe254862608b4cca144511df9c154856b9e53e9",
+    "adapter_sha256": "1e8f6162731819684479edf3b2ef2fb959b471e82f8355b530cace1edd83f100"
+  },
+  "binaries": {
+    "bin/sqlite3": "d2566f565da179db55ffbc35dd30b0794ee5d327b2e91c5b21c8a382f033ae1a",
+    "bin/nginx": "27b8f747606322e99e9c5981c83a0c31bf084093ce3c94e4725ebb5cc04d0c8a",
+    "bin/busybox": "8a4d0fdff0ece12cbb66a14056dceffa5502d31aa4ccd599f2e526ee93303691",
+    "bin/speedtest1": "c2fc3f125452455f7391e3d6f842a45fea3e91a0b6564f44e0acf70eada5c418"
+  },
+  "busybox": {
+    "version": "1.36.1",
+    "url": "https://busybox.net/downloads/busybox-1.36.1.tar.bz2",
+    "sha256": "b8cc24c9574d809e7279c3be349795c5d5ceb6fdf19ca709f80cde50e47de314"
+  },
+  "pi_rs": {
+    "version": "0.1.1",
+    "repository": "https://github.com/hakergeniusz/pi-rs",
+    "commit": "7affb2f9edcea842cee8e846992b8a9dc93e18c9",
+    "program_sha256": "0734e6523df36de87bdf83989a1503bec5faac11b5b77daa73cccf0c4a28093f"
+  }
+}

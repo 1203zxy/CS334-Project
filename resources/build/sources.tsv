@@ -1,0 +1,3 @@
+sqlite	3.54.1	https://sqlite.org/2026/sqlite-autoconf-3540100.tar.gz	926ef8d3eab93fbf6e06011901273eec076b25594a4e1cdadd50c987f4f6d64e
+nginx	1.30.8	https://nginx.org/download/nginx-1.30.8.tar.gz	f867314ada32e717b949930859656c48a72dc6657aec598db58af2f98a40e1c1
+cjson	1.7.19	https://codeload.github.com/DaveGamble/cJSON/tar.gz/refs/tags/v1.7.19	7fa616e3046edfa7a28a32d5f9eacfd23f92900fe1f8ccd988c1662f30454562

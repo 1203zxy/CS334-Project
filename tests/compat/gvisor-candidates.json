@@ -1,0 +1,41 @@
+{
+  "source_commit": "e0fd29a38fec6a6667513708250f5dc1315deef6",
+  "candidates": [
+    {
+      "source_file": "test/syscalls/linux/fsync.cc",
+      "test": "FsyncTest.ODsyncWriteSucceeds",
+      "linux_baseline": "not_run",
+      "reason": "现有应用场景尚未观察到 O_DSYNC，保留诊断候选"
+    },
+    {
+      "source_file": "test/syscalls/linux/fsync.cc",
+      "test": "FsyncTest.FdatasyncTempDirSucceeds",
+      "linux_baseline": "not_run",
+      "reason": "目录同步先选择 fsync 版本，未在 Linux 预检"
+    },
+    {
+      "source_file": "test/syscalls/linux/dup.cc",
+      "test": "DupTest.DupClearsCloExec",
+      "linux_baseline": "not_run",
+      "reason": "课程使用独立共享偏移测试，此原用例尚未构建"
+    },
+    {
+      "source_file": "test/syscalls/linux/epoll.cc",
+      "test": "EpollTest.AllWritable",
+      "linux_baseline": "not_run",
+      "reason": "依赖额外事件源和上游辅助设施，尚未构建"
+    },
+    {
+      "source_file": "test/syscalls/linux/uidgid.cc",
+      "test": "UidGidRootTest.SetgidNotFromThreadGroupLeader",
+      "linux_baseline": "not_run",
+      "reason": "需线程级凭据与 root 测试模型，课程另测有界身份继承"
+    },
+    {
+      "source_file": "test/syscalls/linux/mmap.cc",
+      "test": "MMapTest.MapDevZeroSegfaultAfterUnmap",
+      "linux_baseline": "not_run",
+      "reason": "依赖 /dev/zero、信号与 GoogleTest death-test 设施，另有课程 SIGSEGV 用例"
+    }
+  ]
+}
