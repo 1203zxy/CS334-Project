@@ -23,6 +23,7 @@ pub struct RamInode {
     inner: Inner,
     perm: Mutex<Permissions>,
     ino: u64,
+    mounted: spin::Once<Arc<dyn Inode>>,
     locks: super::locks::Locks,
 }
 type Children = BTreeMap<String, Arc<RamInode>>;
@@ -65,6 +66,7 @@ impl RamInode {
             inner,
             perm: Mutex::new(perm),
             locks: super::locks::Locks::new(),
+            mounted: spin::Once::new(),
             ino: NEXT_INO.fetch_add(1, Relaxed),
         })
     }
@@ -112,6 +114,9 @@ impl RamInode {
         Ok((n, start + n))
     }
     fn check_remove(&self, directory: bool) -> Result<()> {
+        if self.mounted.get().is_some() {
+            return Err(Error::new(Errno::EBUSY));
+        }
         match (&self.inner, directory) {
             (Inner::Directory(_), false) => Err(Error::new(Errno::EISDIR)),
             (Inner::File(_), true) => Err(Error::new(Errno::ENOTDIR)),
@@ -149,17 +154,21 @@ impl Inode for RamInode {
     fn truncate(&self, len: usize) -> Result<()> {
         resize(&mut self.data()?.lock(), len)
     }
-    fn size(&self) -> usize {
-        match &self.inner {
+    fn metadata(&self) -> Result<InodeMeta> {
+        let size = match &self.inner {
             Inner::File(f) => f.lock().len(),
             Inner::Directory(_) => 0,
-        }
-    }
-    fn metadata(&self) -> InodeMeta {
-        InodeMeta {
-            size: self.size(),
+        };
+        Ok(InodeMeta {
+            size,
+            links: if self.parent.lock().upgrade().is_some() {
+                1
+            } else {
+                0
+            },
+            sectors: (size as u64).div_ceil(512),
             ..Default::default()
-        }
+        })
     }
     fn lookup(&self, name: &str) -> Result<Arc<dyn Inode>> {
         let _guard = self.namespace.lock();
@@ -172,7 +181,11 @@ impl Inode for RamInode {
                 dir.lock().get(name).cloned()
             }
         };
-        Ok(found.ok_or(Error::new(Errno::ENOENT))?)
+        let child = found.ok_or(Error::new(Errno::ENOENT))?;
+        if let Some(mount) = child.mounted.get() {
+            return Ok(mount.clone());
+        }
+        Ok(child)
     }
     fn entries(&self) -> Result<Vec<(String, InodeType)>> {
         let _guard = self.namespace.lock();
@@ -183,8 +196,8 @@ impl Inode for RamInode {
             .map(|(name, node)| (name.clone(), node.typ()))
             .collect())
     }
-    fn permissions(&self) -> Permissions {
-        *self.perm.lock()
+    fn permissions(&self) -> Result<Permissions> {
+        Ok(*self.perm.lock())
     }
     fn chmod(&self, mode: u32) -> Result<()> {
         self.perm.lock().mode = mode & 0o777;
@@ -262,6 +275,9 @@ impl Inode for RamInode {
             .get(name)
             .cloned()
             .ok_or(Error::new(Errno::ENOENT))?;
+        if node.mounted.get().is_some() {
+            return Err(Error::new(Errno::EBUSY));
+        }
         if core::ptr::eq(self, dest) && name == new {
             return Ok(());
         }
@@ -305,6 +321,15 @@ pub struct RamFS {
     root: Arc<RamInode>,
 }
 impl RamFS {
+    // Called once, before exposing the namespace to any user task.
+    pub fn mount(&self, name: &str, root: Arc<dyn Inode>) -> Result<()> {
+        let dir = self.root.create(name, InodeType::Directory)?;
+        let point = (&*dir as &dyn core::any::Any)
+            .downcast_ref::<RamInode>()
+            .ok_or(Error::new(Errno::EINVAL))?;
+        point.mounted.call_once(|| root);
+        Ok(())
+    }
     pub fn new() -> Self {
         Self {
             root: RamInode::new(

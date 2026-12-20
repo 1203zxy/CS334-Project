@@ -84,7 +84,7 @@ pub(super) fn run() -> Result<()> {
     file.write(VmReader::from(&b"z"[..]).to_fallible())?;
     let append = FileInode::open(node.clone(), false, true, true);
     append.write(VmReader::from(&b"!"[..]).to_fallible())?;
-    assert_eq!(node.metadata().size, 5);
+    assert_eq!(node.metadata()?.size, 5);
     assert_eq!(
         node.read_at(0, VmWriter::from(&mut buf[..]).to_fallible())?,
         5

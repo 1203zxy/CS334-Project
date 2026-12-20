@@ -45,8 +45,9 @@ pub fn sys_execve(path: Vaddr, argv: Vaddr, envp: Vaddr, process: &Arc<Process>,
         let root = crate::fs::EXT2_FS.get().ok_or_else(|| Error::new(Errno::ENODEV))?.root_inode();
         let node = PathString::for_user(relative.into(), process.fs.cred).lookup(root)?;
         process.fs.cred.check(node.as_ref(), 1)?;
-        if node.size() == 0 || node.size() > 12 * 4096 { return Err(Error::new(Errno::ENOEXEC)); }
-        let mut raw = vec![0; node.size()];
+        let size = node.size()?;
+        if size == 0 || size > 12 * 4096 { return Err(Error::new(Errno::ENOEXEC)); }
+        let mut raw = vec![0; size];
         if node.read_at(0, VmWriter::from(raw.as_mut_slice()).to_fallible())? != raw.len() {
             return Err(Error::new(Errno::EIO));
         }

@@ -35,30 +35,38 @@ fn copyout(p: &Process, addr: usize, bytes: &[u8]) -> Result<()> {
 }
 fn chmod(p: &Process, node: Arc<dyn Inode>, mode: usize) -> Result<()> {
     let uid = p.fs.cred.uid;
-    if uid != 0 && uid != node.permissions().owner.uid {
+    if uid != 0 && uid != node.permissions()?.owner.uid {
         return Err(Error::new(Errno::EPERM));
     }
     node.chmod(mode as u32)
 }
 fn stat(p: &Process, node: Arc<dyn Inode>, ptr: usize) -> Result<()> {
-    let perm = node.permissions();
+    let perm = node.permissions()?;
     let kind = match node.typ() {
         InodeType::File => 0o100000,
         InodeType::Directory => 0o040000,
         InodeType::SymbolLink => 0o120000,
     };
-    let size = node.size() as u64;
-    // asm-generic/stat.h, including zeroed padding and timestamps.
+    let meta = node.metadata()?;
+    let size = meta.size as u64;
+    // asm-generic/stat.h, with zeroed padding.
     let mut buf = [0u8; 128];
-    buf[0..8].copy_from_slice(&(if node.read_only() { 2u64 } else { 1u64 }).to_le_bytes());
+    buf[0..8].copy_from_slice(&node.device_id().to_le_bytes());
     buf[8..16].copy_from_slice(&node.ino().to_le_bytes());
     buf[16..20].copy_from_slice(&(kind | perm.mode).to_le_bytes());
-    buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+    buf[20..24].copy_from_slice(&meta.links.to_le_bytes());
     buf[24..28].copy_from_slice(&perm.owner.uid.to_le_bytes());
     buf[28..32].copy_from_slice(&perm.owner.gid.to_le_bytes());
     buf[48..56].copy_from_slice(&size.to_le_bytes());
     buf[56..60].copy_from_slice(&4096u32.to_le_bytes());
-    buf[64..72].copy_from_slice(&size.div_ceil(512).to_le_bytes());
+    buf[64..72].copy_from_slice(&meta.sectors.to_le_bytes());
+    for (slot, time) in buf[72..120]
+        .chunks_exact_mut(16)
+        .zip([meta.atime, meta.mtime, meta.ctime])
+    {
+        slot[..8].copy_from_slice(&time.as_secs().to_le_bytes());
+        slot[8..].copy_from_slice(&(time.subsec_nanos() as u64).to_le_bytes());
+    }
     copyout(p, ptr, &buf)
 }
 pub(super) fn dispatch(n: usize, args: [usize; 6], p: &Process) -> Result<SyscallReturn> {
@@ -356,7 +364,7 @@ fn record_lock(p: &Process, fd: usize, cmd: usize, addr: usize) -> Result<()> {
     let base = match fl.whence {
         0 => 0,
         1 => f.seek(0, 1)? as i64,
-        2 => node.size() as i64,
+        2 => node.size()? as i64,
         _ => return Err(invalid()),
     };
     let pos = base.checked_add(fl.start).ok_or_else(invalid)?;

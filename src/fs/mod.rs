@@ -2,6 +2,7 @@
 
 pub mod access;
 pub mod ext2;
+pub mod ext4;
 pub mod locks;
 use access::{Credentials, Permissions};
 mod file;
@@ -55,11 +56,14 @@ pub trait FileSystem: Send + Sync {
 }
 
 pub trait Inode: Send + Sync + core::any::Any {
-    fn permissions(&self) -> Permissions {
-        Permissions {
+    fn device_id(&self) -> u64 {
+        if self.read_only() { 2 } else { 1 }
+    }
+    fn permissions(&self) -> Result<Permissions> {
+        Ok(Permissions {
             owner: Credentials::default(),
             mode: 0o555,
-        }
+        })
     }
     fn chmod(&self, _mode: u32) -> Result<()> {
         Err(Error::new(Errno::EROFS))
@@ -108,8 +112,10 @@ pub trait Inode: Send + Sync + core::any::Any {
 
     fn read_at(&self, offset: usize, writer: VmWriter) -> Result<usize>;
     fn write_at(&self, offset: usize, reader: VmReader) -> Result<usize>;
-    fn metadata(&self) -> InodeMeta;
-    fn size(&self) -> usize;
+    fn metadata(&self) -> Result<InodeMeta>;
+    fn size(&self) -> Result<usize> {
+        Ok(self.metadata()?.size)
+    }
 
     fn typ(&self) -> InodeType;
 }
@@ -125,10 +131,12 @@ pub enum InodeType {
 pub struct InodeMeta {
     /// File size
     pub size: usize,
+    pub links: u32,
+    pub sectors: u64,
     /// Last access time
-    atime: Duration,
+    pub atime: Duration,
     /// Last modification time
-    mtime: Duration,
+    pub mtime: Duration,
     /// Last status change time
-    ctime: Duration,
+    pub ctime: Duration,
 }

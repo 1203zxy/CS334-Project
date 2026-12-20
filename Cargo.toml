@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+rsext4 = "=0.9.2"
 ostd = { path = ".deps/asterinas/ostd", default-features = false }
 osdk-frame-allocator = { path = ".deps/asterinas/osdk/deps/frame-allocator" }
 osdk-heap-allocator = { path = ".deps/asterinas/osdk/deps/heap-allocator" }

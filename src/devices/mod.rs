@@ -32,6 +32,7 @@ pub(crate) struct Block {
 }
 
 impl Block {
+    pub(crate) fn capacity(&self) -> u64 { self.capacity }
     pub(crate) fn open() -> Result<Self> {
         let mut device = Device::find(2)?;
         device.start(1 << 9, 1)?; // VIRTIO_BLK_F_FLUSH is required by this course.

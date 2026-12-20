@@ -71,6 +71,8 @@ impl Inode {
             sector_ptr,
             meta: crate::fs::InodeMeta {
                 size: raw_inode.size_low as usize,
+                links: 1,
+                sectors: (raw_inode.size_low as u64).div_ceil(512),
                 atime: core::time::Duration::from_secs(raw_inode.atime.into()),
                 mtime: core::time::Duration::from_secs(raw_inode.mtime.into()),
                 ctime: core::time::Duration::from_secs(raw_inode.ctime.into()),
@@ -183,12 +185,8 @@ impl super::super::Inode for Inode {
         Err(Error::new(Errno::EROFS))
     }
 
-    fn metadata(&self) -> crate::fs::InodeMeta {
-        self.meta
-    }
-
-    fn size(&self) -> usize {
-        self.meta.size
+    fn metadata(&self) -> Result<crate::fs::InodeMeta> {
+        Ok(self.meta)
     }
 
     fn typ(&self) -> InodeType {

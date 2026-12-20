@@ -52,7 +52,7 @@ impl FileLike for FileInode {
         let base = match whence {
             0 => 0,
             1 => *pos,
-            2 => self.inode.size(),
+            2 => self.inode.size()?,
             _ => return Err(Error::new(Errno::EINVAL)),
         };
         *pos = base

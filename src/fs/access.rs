@@ -18,7 +18,7 @@ pub struct Permissions {
 
 impl Credentials {
     pub fn check(self, node: &dyn Inode, want: u32) -> Result<()> {
-        let Permissions { owner, mode } = node.permissions();
+        let Permissions { owner, mode } = node.permissions()?;
         if self.uid == 0
             && (want & 1 == 0 || node.typ() == InodeType::Directory || mode & 0o111 != 0)
         {
