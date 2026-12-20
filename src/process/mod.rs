@@ -42,6 +42,7 @@ pub struct Process {
     // ======================== Basic info of process ===========================
     /// The id of this process.
     pid: Pid,
+    pub fs: crate::fs::access::FsContext,
     /// Process state
     status: ProcessStatus,
     /// The thread of this process
@@ -67,9 +68,20 @@ pub struct Process {
 
 impl Process {
     pub fn new(user_prog_bin: &[u8]) -> Arc<Self> {
-        let (memory_space, user_context) = elf::create_user_space(user_prog_bin, b"init_proc", &[b"init_proc".to_vec()], &[]).expect("init ELF");
+        let root = crate::fs::ROOT.get().unwrap().root_inode();
+        let fs = crate::fs::access::FsContext::new(Default::default(), root);
+        Self::spawn(user_prog_bin, b"init_proc", &[b"init_proc".to_vec()], &[], fs)
+            .expect("init ELF")
+    }
+
+    pub fn spawn(
+        binary: &[u8], path: &[u8], args: &[alloc::vec::Vec<u8>],
+        env: &[alloc::vec::Vec<u8>], fs: crate::fs::access::FsContext,
+    ) -> Result<Arc<Self>> {
+        let (memory_space, user_context) = elf::create_user_space(binary, path, args, env, fs.cred)?;
 
         let process = Arc::new(Process {
+            fs,
             pid: alloc_pid(),
             status: ProcessStatus::new(),
             task: Once::new(),
@@ -88,7 +100,7 @@ impl Process {
         process.status.set_runnable();
         PROCESS_TABLE.lock().insert(process.pid(), process.clone());
 
-        process
+        Ok(process)
     }
 
     pub fn fork(self: &Arc<Self>, user_context: &UserContext) -> Arc<Process> {
@@ -112,6 +124,7 @@ impl Process {
             wait_children_queue: WaitQueue::new(),
             exited: WaitQueue::new(),
             file_table: Mutex::new(self.file_table().duplicate()),
+            fs: self.fs.fork(),
         });
 
         let task = create_user_task(&child_process, Box::new(user_context));
@@ -130,7 +143,7 @@ impl Process {
 
     pub fn exec(&self, binary: &[u8], path: &[u8], args: &[alloc::vec::Vec<u8>],
                 env: &[alloc::vec::Vec<u8>]) -> Result<UserContext> {
-        let (mut_space, context) = elf::create_user_space(binary, path, args, env)?;
+        let (mut_space, context) = elf::create_user_space(binary, path, args, env, self.fs.cred)?;
         let space = Arc::new(mut_space);
         space.vm_space().activate();
         *self.memory_space.lock() = space;
@@ -184,7 +197,11 @@ impl Process {
     }
 
     pub fn exit(&self, exit_code: u32) {
-        self.file_table.lock().clear();
+        {
+            let mut table = self.file_table.lock();
+            table.release_locks(self.pid(), false);
+            table.clear();
+        }
         self.status.exit(exit_code);
         self.exited.wake_all();
         self.reparent_children_to_init();

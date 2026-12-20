@@ -13,8 +13,7 @@ pub fn init() {
 pub fn lookup_progs(prog_name: &str) -> Result<&'static [u8]> {
     USER_PROGS
         .get()
-        .unwrap()
-        .get(prog_name)
+        .and_then(|programs| programs.get(prog_name))
         .ok_or(Error::new(Errno::ENOENT))
         .copied()
 }

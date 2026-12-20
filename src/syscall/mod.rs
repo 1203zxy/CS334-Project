@@ -1,3 +1,4 @@
+mod files;
 mod brk;
 mod clone;
 mod exec;
@@ -75,6 +76,7 @@ pub fn handle_syscall(user_context: &mut UserContext, current_process: &Arc<Proc
     );
 
     let ret: Result<SyscallReturn> = match user_context.a7() {
+        n @ (17 | 23..=25 | 34 | 35 | 38 | 45 | 46 | 48..=50 | 52 | 53 | 61 | 62 | 67 | 68 | 79 | 80 | 82 | 83 | 148 | 150 | 166 | 174..=177 | 276 | 439) => files::dispatch(n, args, current_process),
         SYS_PIPE2 => sys_pipe2(args[0] as _, args[1] as _, current_process),
 
         SYS_WRITEV => sys_writev(args[0] as _, args[1] as _, args[2] as _, current_process),
@@ -83,7 +85,7 @@ pub fn handle_syscall(user_context: &mut UserContext, current_process: &Arc<Proc
         SYS_MPROTECT => mmap::sys_mprotect(args[0], args[1], args[2], current_process),
         233 => Err(Error::new(Errno::ENOSYS)),
         57 => current_process.file_table().close(args[0] as i32)
-            .map(|_| SyscallReturn(0)).ok_or_else(|| Error::new(Errno::EBADF)),
+            .map(|e| { e.release_locks(current_process.pid()); SyscallReturn(0) }).ok_or_else(|| Error::new(Errno::EBADF)),
         96 | 178 => Ok(SyscallReturn(current_process.pid() as _)),
         SYS_GETPID => Ok(SyscallReturn(current_process.pid() as _)),
         SYS_GETPPID => {

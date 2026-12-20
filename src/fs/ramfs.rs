@@ -1,3 +1,6 @@
+use super::access::{Credentials, Permissions};
+use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+static NEXT_INO: AtomicU64 = AtomicU64::new(1);
 use super::{FileSystem, Inode, InodeMeta, InodeType};
 use crate::error::{Errno, Error, Result};
 use alloc::{
@@ -18,6 +21,9 @@ pub struct RamInode {
     this: Weak<Self>,
     parent: Mutex<Weak<Self>>,
     inner: Inner,
+    perm: Mutex<Permissions>,
+    ino: u64,
+    locks: super::locks::Locks,
 }
 type Children = BTreeMap<String, Arc<RamInode>>;
 enum Inner {
@@ -46,12 +52,20 @@ fn resize(buf: &mut Vec<u8>, len: usize) -> Result<()> {
 }
 
 impl RamInode {
-    fn new(namespace: Arc<Mutex<()>>, parent: Option<Weak<Self>>, inner: Inner) -> Arc<Self> {
+    fn new(
+        namespace: Arc<Mutex<()>>,
+        parent: Option<Weak<Self>>,
+        inner: Inner,
+        perm: Permissions,
+    ) -> Arc<Self> {
         Arc::new_cyclic(|this| Self {
             namespace,
             this: this.clone(),
             parent: Mutex::new(parent.unwrap_or_else(|| this.clone())),
             inner,
+            perm: Mutex::new(perm),
+            locks: super::locks::Locks::new(),
+            ino: NEXT_INO.fetch_add(1, Relaxed),
         })
     }
     fn dir(&self) -> Result<&Mutex<Children>> {
@@ -169,7 +183,41 @@ impl Inode for RamInode {
             .map(|(name, node)| (name.clone(), node.typ()))
             .collect())
     }
+    fn permissions(&self) -> Permissions {
+        *self.perm.lock()
+    }
+    fn chmod(&self, mode: u32) -> Result<()> {
+        self.perm.lock().mode = mode & 0o777;
+        Ok(())
+    }
+    fn locks(&self) -> Option<&super::locks::Locks> {
+        Some(&self.locks)
+    }
+    fn read_only(&self) -> bool {
+        false
+    }
+    fn ino(&self) -> u64 {
+        self.ino
+    }
+    // RamFS has no deferred device writes.
+    fn sync(&self, _data_only: bool) -> Result<()> {
+        Ok(())
+    }
     fn create(&self, name: &str, typ: InodeType) -> Result<Arc<dyn Inode>> {
+        self.create_with(
+            name,
+            typ,
+            Permissions {
+                owner: Credentials::default(),
+                mode: if typ == InodeType::Directory {
+                    0o755
+                } else {
+                    0o644
+                },
+            },
+        )
+    }
+    fn create_with(&self, name: &str, typ: InodeType, perm: Permissions) -> Result<Arc<dyn Inode>> {
         validate(name)?;
         let _guard = self.namespace.lock();
         let mut dir = self.linked_dir()?.lock();
@@ -181,7 +229,7 @@ impl Inode for RamInode {
             InodeType::Directory => Inner::Directory(Mutex::new(BTreeMap::new())),
             _ => return Err(Error::new(Errno::ENOSYS)),
         };
-        let node = Self::new(self.namespace.clone(), Some(self.this.clone()), inner);
+        let node = Self::new(self.namespace.clone(), Some(self.this.clone()), inner, perm);
         dir.insert(name.to_string(), node.clone());
         Ok(node)
     }
@@ -263,6 +311,10 @@ impl RamFS {
                 Arc::new(Mutex::new(())),
                 None,
                 Inner::Directory(Mutex::new(BTreeMap::new())),
+                Permissions {
+                    owner: Credentials::default(),
+                    mode: 0o755,
+                },
             ),
         }
     }

@@ -1,4 +1,4 @@
-use alloc::{sync::Arc, vec};
+use alloc::sync::Arc;
 use ostd::{
     early_print,
     mm::{FallibleVmRead, VmReader, VmWriter},
@@ -14,6 +14,7 @@ pub trait FileLike: Sync + Send {
     fn read(&self, writer: VmWriter) -> Result<usize>;
     fn write(&self, reader: VmReader) -> Result<usize>;
 
+    fn access_flags(&self) -> u32 { 0 }
     fn seek(&self, _offset: isize, _whence: usize) -> Result<usize> {
         Err(Error::new(Errno::ESPIPE))
     }
@@ -56,14 +57,9 @@ impl FileLike for Stdout {
         Err(Error::new(Errno::ENOSYS))
     }
 
-    fn write(&self, mut buf: VmReader) -> Result<usize> {
-        let mut buffer = vec![0u8; buf.remain()];
-        buf.read_fallible(&mut VmWriter::from(&mut buffer as &mut [u8]))
-            .unwrap();
-
-        early_print!("{}", alloc::string::String::from_utf8_lossy(&buffer));
-
-        Ok(buffer.len())
+    fn access_flags(&self) -> u32 { 1 }
+    fn write(&self, buf: VmReader) -> Result<usize> {
+        console_write(buf)
     }
 }
 
@@ -74,13 +70,23 @@ impl FileLike for Stderr {
         Err(Error::new(Errno::ENOSYS))
     }
 
-    fn write(&self, mut buf: VmReader) -> Result<usize> {
-        let mut buffer = vec![0u8; buf.remain()];
-        buf.read_fallible(&mut VmWriter::from(&mut buffer as &mut [u8]))
-            .unwrap();
-
-        early_print!("{}", alloc::string::String::from_utf8_lossy(&buffer));
-
-        Ok(buffer.len())
+    fn access_flags(&self) -> u32 { 1 }
+    fn write(&self, buf: VmReader) -> Result<usize> {
+        console_write(buf)
     }
+}
+
+fn console_write(mut buf: VmReader) -> Result<usize> {
+    let mut chunk = [0u8; 512];
+    let mut total = 0;
+    while buf.remain() > 0 {
+        let n = match buf.read_fallible(&mut VmWriter::from(&mut chunk[..])) {
+            Ok(n) | Err((_, n)) if n != 0 => n,
+            _ if total > 0 => break,
+            _ => return Err(Error::new(Errno::EFAULT)),
+        };
+        early_print!("{}", alloc::string::String::from_utf8_lossy(&chunk[..n]));
+        total += n;
+    }
+    Ok(total)
 }

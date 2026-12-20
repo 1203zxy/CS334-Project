@@ -4,9 +4,9 @@ use log::debug;
 use ostd::mm::Vaddr;
 
 use crate::error::{Errno, Error, Result};
-use crate::fs::InodeType;
 use crate::fs::file_table::FileEntry;
 use crate::fs::util::PathString;
+use crate::fs::{Inode, InodeType};
 use crate::process::Process;
 use crate::syscall::SyscallReturn;
 
@@ -33,8 +33,6 @@ pub fn sys_openat(
         dfd, file_name, flags, mode
     );
 
-    let bytes = super::exec::user_string(&current_process.memory_space(), file_name, 4096)?;
-    let file_name = core::str::from_utf8(&bytes).map_err(|_| Error::new(Errno::ENOENT))?;
     let access = flags & 3;
     if access == 3 {
         return Err(Error::new(Errno::EINVAL));
@@ -43,60 +41,40 @@ pub fn sys_openat(
     let create = flags.contains(OpenFlags::O_CREAT);
     let writable = access != 0;
     let truncate = flags.contains(OpenFlags::O_TRUNC);
-    let absolute = file_name.starts_with('/');
-    let path = file_name.trim_start_matches('/');
-    let (root, name) = if absolute && (path == "ext2" || path.starts_with("ext2/")) {
-        if create || writable || truncate {
-            return Err(Error::new(Errno::EROFS));
-        }
-        (
-            crate::fs::EXT2_FS
-                .get()
-                .ok_or(Error::new(Errno::ENODEV))?
-                .root_inode(),
-            &path[4..],
-        )
-    } else if absolute || dfd as i32 == -100 {
-        (crate::fs::ROOT.get().unwrap().root_inode(), file_name)
-    } else {
-        let table = current_process.file_table();
-        let node = table
-            .get(dfd as i32)
-            .ok_or(Error::new(Errno::EBADF))?
-            .file()
-            .as_inode()
-            .ok_or(Error::new(Errno::ENOTDIR))?;
-        if node.typ() != InodeType::Directory {
-            return Err(Error::new(Errno::ENOTDIR));
-        }
-        (node, file_name)
-    };
+    let (root, path) = resolve(current_process, dfd, file_name)?;
+    if (create || truncate || writable) && root.read_only() {
+        return Err(Error::new(Errno::EROFS));
+    }
     if create && flags.contains(OpenFlags::O_DIRECTORY) {
         return Err(Error::new(Errno::EINVAL));
     }
-    let path = PathString::new(
-        if name.is_empty() && absolute {
-            "/"
-        } else {
-            name
-        }
-        .to_string(),
-    );
     // Fail before creating/truncating a file if there is no descriptor available.
     let mut table = current_process.file_table();
     if table.len() >= crate::fs::file_table::MAX_FDS {
         return Err(Error::new(Errno::EMFILE));
     }
-    let node = if create {
-        match path.create(root.clone(), InodeType::File) {
-            Err(e) if e.code == Errno::EEXIST && !flags.contains(OpenFlags::O_EXCL) => {
-                path.lookup(root)?
-            }
-            result => result?,
+    let (node, created) = match path.lookup(root.clone()) {
+        Ok(_) if create && flags.contains(OpenFlags::O_EXCL) => {
+            return Err(Error::new(Errno::EEXIST));
         }
-    } else {
-        path.lookup(root)?
+        Ok(node) => (node, false),
+        Err(e) if create && e.code == Errno::ENOENT => {
+            if path.trailing_slash() {
+                return Err(Error::new(Errno::EISDIR));
+            }
+            let (parent, name) = path.parent(root)?;
+            current_process.fs.cred.check(parent.as_ref(), 3)?;
+            (
+                parent.create_with(name, InodeType::File, current_process.fs.permissions(mode))?,
+                true,
+            )
+        }
+        Err(e) => return Err(e),
     };
+    if !created {
+        let want = if access == 1 { 0 } else { 4 } | if writable || truncate { 2 } else { 0 };
+        current_process.fs.cred.check(node.as_ref(), want)?;
+    }
     if flags.contains(OpenFlags::O_DIRECTORY) && node.typ() != InodeType::Directory {
         return Err(Error::new(Errno::ENOTDIR));
     }
@@ -116,4 +94,50 @@ pub fn sys_openat(
     entry.cloexec = flags.contains(OpenFlags::O_CLOEXEC);
     let fd = table.insert(entry)?;
     Ok(SyscallReturn(fd as _))
+}
+
+pub(super) fn resolve(
+    current_process: &Process,
+    dfd: usize,
+    file_name: usize,
+) -> Result<(Arc<dyn Inode>, PathString)> {
+    let bytes = super::exec::user_string(&current_process.memory_space(), file_name, 4096)?;
+    let file_name = core::str::from_utf8(&bytes).map_err(|_| Error::new(Errno::ENOENT))?;
+    let absolute = file_name.starts_with('/');
+    let path = file_name.trim_start_matches('/');
+    let (root, name) = if absolute && (path == "ext2" || path.starts_with("ext2/")) {
+        (
+            crate::fs::EXT2_FS
+                .get()
+                .ok_or(Error::new(Errno::ENODEV))?
+                .root_inode(),
+            &path[4..],
+        )
+    } else if absolute {
+        (crate::fs::ROOT.get().unwrap().root_inode(), file_name)
+    } else if dfd as i32 == -100 {
+        (current_process.fs.cwd.lock().clone(), file_name)
+    } else {
+        let table = current_process.file_table();
+        let node = table
+            .get(dfd as i32)
+            .ok_or(Error::new(Errno::EBADF))?
+            .file()
+            .as_inode()
+            .ok_or(Error::new(Errno::ENOTDIR))?;
+        if node.typ() != InodeType::Directory {
+            return Err(Error::new(Errno::ENOTDIR));
+        }
+        (node, file_name)
+    };
+    let path = PathString::for_user(
+        if name.is_empty() && absolute {
+            "/"
+        } else {
+            name
+        }
+        .to_string(),
+        current_process.fs.cred,
+    );
+    Ok((root, path))
 }

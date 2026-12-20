@@ -18,6 +18,13 @@ impl FileEntry {
             cloexec: false,
         }
     }
+    pub fn release_locks(&self, pid: usize) {
+        if let Some(node) = self.file.as_inode() {
+            if let Some(locks) = node.locks() {
+                locks.release(pid)
+            }
+        }
+    }
     pub fn file(&self) -> &Arc<dyn FileLike> {
         &self.file
     }
@@ -103,6 +110,14 @@ impl FileTable {
         let entry = self.table.get_mut(fd as usize)?.take()?;
         self.fds_in_use -= 1;
         Some(entry)
+    }
+    pub fn release_locks(&self, pid: usize, exec_only: bool) {
+        for entry in self.table.iter().flatten() {
+            if exec_only && !entry.cloexec {
+                continue;
+            }
+            entry.release_locks(pid);
+        }
     }
     pub fn close_on_exec(&mut self) {
         for entry in &mut self.table {

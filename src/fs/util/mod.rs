@@ -61,15 +61,29 @@ impl FileLike for FileInode {
             .ok_or(Error::new(Errno::EINVAL))?;
         Ok(*pos)
     }
+    fn access_flags(&self) -> u32 {
+        (match (self.readable, self.writable) {
+            (true, true) => 2,
+            (false, true) => 1,
+            _ => 0,
+        }) | if self.append { 1024 } else { 0 }
+    }
     fn as_inode(&self) -> Option<Arc<dyn Inode>> {
         Some(self.inode.clone())
     }
 }
 
-pub struct PathString(String);
+use super::access::Credentials;
+pub struct PathString(String, Credentials);
 impl PathString {
     pub fn new(path: String) -> Self {
-        Self(path)
+        Self(path, Credentials::default())
+    }
+    pub fn for_user(path: String, cred: Credentials) -> Self {
+        Self(path, cred)
+    }
+    pub fn trailing_slash(&self) -> bool {
+        self.0.ends_with('/')
     }
     fn validate(&self) -> Result<()> {
         if self.0.is_empty() {
@@ -80,11 +94,12 @@ impl PathString {
         }
         Ok(())
     }
-    fn walk(mut node: Arc<dyn Inode>, path: &str) -> Result<Arc<dyn Inode>> {
+    fn walk(&self, mut node: Arc<dyn Inode>, path: &str) -> Result<Arc<dyn Inode>> {
         for name in path.split('/').filter(|s| !s.is_empty()) {
             if node.typ() != InodeType::Directory {
                 return Err(Error::new(Errno::ENOTDIR));
             }
+            self.1.check(node.as_ref(), 1)?;
             if name != "." {
                 node = node.lookup(name)?;
             }
@@ -93,7 +108,7 @@ impl PathString {
     }
     pub fn lookup(&self, start: Arc<dyn Inode>) -> Result<Arc<dyn Inode>> {
         self.validate()?;
-        let node = Self::walk(start, &self.0)?;
+        let node = self.walk(start, &self.0)?;
         if self.0.ends_with('/') && node.typ() != InodeType::Directory {
             return Err(Error::new(Errno::ENOTDIR));
         }
@@ -106,10 +121,11 @@ impl PathString {
         if name.is_empty() {
             return Err(Error::new(Errno::EBUSY));
         }
-        let parent = Self::walk(start, prefix)?;
+        let parent = self.walk(start, prefix)?;
         if parent.typ() != InodeType::Directory {
             return Err(Error::new(Errno::ENOTDIR));
         }
+        self.1.check(parent.as_ref(), 1)?;
         Ok((parent, name))
     }
     pub fn create(&self, start: Arc<dyn Inode>, typ: InodeType) -> Result<Arc<dyn Inode>> {

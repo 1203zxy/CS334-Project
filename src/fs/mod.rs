@@ -1,6 +1,9 @@
 #![expect(unused)]
 
+pub mod access;
 pub mod ext2;
+pub mod locks;
+use access::{Credentials, Permissions};
 mod file;
 pub mod file_table;
 pub mod pipe;
@@ -52,6 +55,35 @@ pub trait FileSystem: Send + Sync {
 }
 
 pub trait Inode: Send + Sync + core::any::Any {
+    fn permissions(&self) -> Permissions {
+        Permissions {
+            owner: Credentials::default(),
+            mode: 0o555,
+        }
+    }
+    fn chmod(&self, _mode: u32) -> Result<()> {
+        Err(Error::new(Errno::EROFS))
+    }
+    fn create_with(
+        &self,
+        _name: &str,
+        _typ: InodeType,
+        _perm: Permissions,
+    ) -> Result<Arc<dyn Inode>> {
+        Err(Error::new(Errno::EROFS))
+    }
+    fn sync(&self, _data_only: bool) -> Result<()> {
+        Err(Error::new(Errno::EROFS))
+    }
+    fn locks(&self) -> Option<&locks::Locks> {
+        None
+    }
+    fn read_only(&self) -> bool {
+        true
+    }
+    fn ino(&self) -> u64 {
+        0
+    }
     fn truncate(&self, _len: usize) -> Result<()> {
         Err(Error::new(Errno::EROFS))
     }

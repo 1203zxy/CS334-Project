@@ -20,6 +20,7 @@ pub fn create_user_space(
     path: &[u8],
     args: &[Vec<u8>],
     env: &[Vec<u8>],
+    cred: crate::fs::access::Credentials,
 ) -> Result<(MemorySpace, UserContext)> {
     let format = || Error::new(Errno::ENOEXEC);
     // ELF64, little endian, executable and RISC-V.
@@ -107,7 +108,7 @@ pub fn create_user_space(
     stack[data..data + 8].copy_from_slice(&entropy.to_le_bytes());
     stack[data + 8..data + 16].copy_from_slice(&(!entropy).to_le_bytes());
     words.extend([3, phdr.unwrap_or(0), 4, 56, 5, count, 6, PAGE_SIZE, 9, entry,
-                  11, 0, 12, 0, 13, 0, 14, 0, 25, top_page + data, 31, execfn, 0, 0]);
+                  11, cred.uid as usize, 12, cred.uid as usize, 13, cred.gid as usize, 14, cred.gid as usize, 25, top_page + data, 31, execfn, 0, 0]);
     let sp = data.checked_sub(words.len() * 8).ok_or_else(|| Error::new(Errno::E2BIG))? & !15;
     for (slot, value) in stack[sp..].chunks_exact_mut(8).zip(words) {
         slot.copy_from_slice(&value.to_le_bytes());

@@ -1,11 +1,6 @@
-use core::str;
-
-use alloc::{sync::Arc, vec};
+use alloc::sync::Arc;
 use log::debug;
-use ostd::{
-    early_print,
-    mm::{FallibleVmRead, Vaddr, VmWriter},
-};
+use ostd::mm::Vaddr;
 
 use crate::{
     error::{Errno, Error, Result},
@@ -14,7 +9,15 @@ use crate::{
 };
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, zerocopy::FromBytes, zerocopy::IntoBytes, zerocopy::Immutable, zerocopy::KnownLayout)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    zerocopy::FromBytes,
+    zerocopy::IntoBytes,
+    zerocopy::Immutable,
+    zerocopy::KnownLayout,
+)]
 pub struct IoVec {
     base: Vaddr,
     len: usize,
@@ -31,34 +34,47 @@ pub fn sys_writev(
         fd, io_vec_ptr, io_vec_count
     );
 
-    let mut total_len = 0;
-
-    let mut current_addr = io_vec_ptr;
-    let memory_space = current_process.memory_space();
-
-    for _ in 0..io_vec_count {
-        let mut reader = memory_space
-            .vm_space()
-            .reader(current_addr, size_of::<IoVec>())
-            .unwrap();
-        let io_vec: IoVec = reader.read_val().unwrap();
-
-        let mut buf = vec![0u8; io_vec.len];
-
-        let mut buffer = memory_space
-            .vm_space()
-            .reader(io_vec.base, io_vec.len)
-            .unwrap();
-        buffer
-            .read_fallible(&mut VmWriter::from(&mut buf as &mut [u8]))
-            .unwrap();
-
-        total_len += io_vec.len;
-        early_print!("{}", str::from_utf8(&buf).unwrap());
-        current_addr += size_of::<IoVec>();
+    if io_vec_count > 1024 {
+        return Err(Error::new(Errno::EINVAL));
     }
-
-    Ok(SyscallReturn(total_len as _))
+    let file = current_process
+        .file_table()
+        .get(fd)
+        .ok_or(Error::new(Errno::EBADF))?
+        .file()
+        .clone();
+    let space = current_process.memory_space();
+    let vm = space.vm_space();
+    let mut total = 0usize;
+    for index in 0..io_vec_count {
+        let write_one = || {
+            let address = io_vec_ptr
+                .checked_add(index * size_of::<IoVec>())
+                .ok_or(Error::new(Errno::EFAULT))?;
+            let iov: IoVec = vm
+                .reader(address, size_of::<IoVec>())
+                .and_then(|mut reader| reader.read_val())
+                .map_err(|_| Error::new(Errno::EFAULT))?;
+            if iov.len > isize::MAX as usize - total {
+                return Err(Error::new(Errno::EINVAL));
+            }
+            let reader = vm
+                .reader(iov.base, iov.len)
+                .map_err(|_| Error::new(Errno::EFAULT))?;
+            file.write(reader).map(|n| (n, iov.len))
+        };
+        match write_one() {
+            Ok((n, len)) => {
+                total += n;
+                if n < len {
+                    break;
+                }
+            }
+            Err(_) if total > 0 => break,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(SyscallReturn(total as _))
 }
 
 pub fn sys_write(
@@ -78,7 +94,12 @@ pub fn sys_write(
         .reader(buf, count)
         .map_err(|_| Error::new(Errno::EFAULT))?;
 
-    let file = current_process.file_table().get(fd).ok_or(Error::new(Errno::EBADF))?.file().clone();
+    let file = current_process
+        .file_table()
+        .get(fd)
+        .ok_or(Error::new(Errno::EBADF))?
+        .file()
+        .clone();
     let write_len = file.write(reader)?;
 
     Ok(SyscallReturn(write_len as _))
