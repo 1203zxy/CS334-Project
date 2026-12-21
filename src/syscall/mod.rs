@@ -127,6 +127,7 @@ pub fn handle_syscall(user_context: &mut UserContext, current_process: &Arc<Proc
             current_process,
         ),
         SYS_CLOCK_GETTIME => sys_clock_gettime(args[0] as _, args[1] as _, current_process),
+        169 => time::sys_gettimeofday(args[0], args[1], current_process),
         SYS_REBOOT if current_process.pid() == 1 => sys_exit(0, current_process),
         SYS_REBOOT => Err(Error::new(Errno::EPERM)),
         SYS_READ => sys_read(args[0] as _, args[1] as _, args[2] as _, current_process),

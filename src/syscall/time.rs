@@ -7,7 +7,10 @@ use ostd::{mm::Vaddr, timer::Jiffies};
 
 use super::SyscallReturn;
 
-use crate::{error::{Errno, Error, Result}, process::Process};
+use crate::{
+    error::{Errno, Error, Result},
+    process::Process,
+};
 
 pub fn sys_clock_gettime(
     clockid: i32,
@@ -17,14 +20,21 @@ pub fn sys_clock_gettime(
     debug!("Gettime, clockid: {}", clockid);
 
     let clock = ClockId::try_from(clockid).map_err(|_| Error::new(Errno::EINVAL))?;
-    if clock != ClockId::CLOCK_MONOTONIC {
-        return Err(Error::new(Errno::ENOSYS));
-    }
+    let duration = match clock {
+        ClockId::CLOCK_REALTIME | ClockId::CLOCK_REALTIME_COARSE => {
+            crate::drivers::rtc::realtime()?
+        }
+        ClockId::CLOCK_MONOTONIC | ClockId::CLOCK_MONOTONIC_COARSE => {
+            Jiffies::elapsed().as_duration()
+        }
+        _ => return Err(Error::new(Errno::ENOSYS)),
+    };
 
     let space = current_process.memory_space();
     let vm_space = space.vm_space();
-    let duration = Jiffies::elapsed().as_duration();
-    vm_space.writer(timespec_addr, size_of::<timespec_t>())
+
+    vm_space
+        .writer(timespec_addr, size_of::<timespec_t>())
         .and_then(|mut writer| writer.write_val(&timespec_t::from(duration)))
         .map_err(|_| Error::new(Errno::EFAULT))?;
 
@@ -46,7 +56,16 @@ pub enum ClockId {
 }
 
 #[repr(C)]
-#[derive(Debug, Default, Copy, Clone, zerocopy::FromBytes, zerocopy::IntoBytes, zerocopy::Immutable, zerocopy::KnownLayout)]
+#[derive(
+    Debug,
+    Default,
+    Copy,
+    Clone,
+    zerocopy::FromBytes,
+    zerocopy::IntoBytes,
+    zerocopy::Immutable,
+    zerocopy::KnownLayout,
+)]
 pub struct timespec_t {
     pub sec: i64,
     pub nsec: i64,
@@ -58,4 +77,23 @@ impl From<Duration> for timespec_t {
         let nsec = duration.subsec_nanos() as i64;
         timespec_t { sec, nsec }
     }
+}
+
+// RV64 timeval has two signed 64-bit fields, timezone has two 32-bit fields.
+pub fn sys_gettimeofday(tv: Vaddr, tz: Vaddr, process: &Process) -> Result<SyscallReturn> {
+    let space = process.memory_space();
+    let vm = space.vm_space();
+    if tv != 0 {
+        let now = crate::drivers::rtc::realtime()?;
+        let pair = [now.as_secs() as i64, now.subsec_micros() as i64];
+        vm.writer(tv, core::mem::size_of_val(&pair))
+            .and_then(|mut w| w.write_val(&pair))
+            .map_err(|_| Error::new(Errno::EFAULT))?;
+    }
+    if tz != 0 {
+        vm.writer(tz, 8)
+            .and_then(|mut w| w.write_val(&[0i32; 2]))
+            .map_err(|_| Error::new(Errno::EFAULT))?;
+    }
+    Ok(SyscallReturn(0))
 }

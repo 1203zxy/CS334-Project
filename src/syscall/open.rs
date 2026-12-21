@@ -103,6 +103,14 @@ pub(super) fn resolve(
 ) -> Result<(Arc<dyn Inode>, PathString)> {
     let bytes = super::exec::user_string(&current_process.memory_space(), file_name, 4096)?;
     let file_name = core::str::from_utf8(&bytes).map_err(|_| Error::new(Errno::ENOENT))?;
+    resolve_name(current_process, dfd, file_name)
+}
+
+pub(super) fn resolve_name(
+    current_process: &Process,
+    dfd: usize,
+    file_name: &str,
+) -> Result<(Arc<dyn Inode>, PathString)> {
     let absolute = file_name.starts_with('/');
     let path = file_name.trim_start_matches('/');
     let (root, name) = if absolute && (path == "ext2" || path.starts_with("ext2/")) {

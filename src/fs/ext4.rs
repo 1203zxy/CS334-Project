@@ -17,8 +17,7 @@ use alloc::{
     vec::Vec,
 };
 use ostd::{
-    io::IoMem,
-    mm::{FallibleVmRead, FallibleVmWrite, VmIoOnce, VmReader, VmWriter},
+    mm::{FallibleVmRead, FallibleVmWrite, VmReader, VmWriter},
     sync::Mutex,
 };
 use rsext4::{
@@ -28,17 +27,11 @@ use rsext4::{
     UnlinkOutcome,
 };
 
-struct Rtc(IoMem);
+struct Rtc;
 impl Clock for Rtc {
     fn now(&self) -> Ext4Result<Ext4Timestamp> {
-        // QEMU virt Goldfish RTC latches the high word on a low-word read.
-        let low = self.0.read_once::<u32>(0).map_err(|_| Ext4Error::io())?;
-        let high = self.0.read_once::<u32>(4).map_err(|_| Ext4Error::io())?;
-        let ns = ((high as u64) << 32) | low as u64;
-        Ok(Ext4Timestamp::new(
-            (ns / 1_000_000_000) as i64,
-            (ns % 1_000_000_000) as u32,
-        ))
+        let now = crate::drivers::rtc::realtime().map_err(|_| Ext4Error::io())?;
+        Ok(Ext4Timestamp::new(now.as_secs() as i64, now.subsec_nanos()))
     }
 }
 impl From<Ext4Error> for Error {
@@ -141,7 +134,7 @@ impl State {
 }
 impl Mount {
     pub fn open(device: BlockDevice, parent: &Arc<dyn Inode>) -> Result<Arc<Self>> {
-        let clock = Rtc(IoMem::acquire(0x101000..0x102000).map_err(|_| Error::new(Errno::EIO))?);
+        let clock = Rtc;
         let volume = Ext4::mount(
             device,
             MountServices::new(clock, (), NoopObserver),

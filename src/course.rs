@@ -57,6 +57,52 @@ enum Outcome {
     Fault,
 }
 
+// Populate the volatile namespace from the initrd. Never overwrite persistent
+// files in /disk when booting a second time.
+fn install_file(
+    path: &str,
+    bytes: &[u8],
+    mode: u32,
+) -> crate::error::Result<alloc::sync::Arc<dyn crate::fs::Inode>> {
+    use crate::{
+        error::{Errno, Error},
+        fs::{InodeType, ROOT, access::Permissions},
+    };
+    use ostd::mm::VmReader;
+    let invalid = || Error::new(Errno::EINVAL);
+    let path = path.strip_prefix('/').ok_or_else(invalid)?;
+    if path == "disk" || path.starts_with("disk/") {
+        return Err(invalid());
+    }
+    let mut parts = path.split('/').peekable();
+    let mut parent = ROOT.get().ok_or_else(invalid)?.root_inode();
+    while let Some(part) = parts.next() {
+        if matches!(part, "" | "." | "..") {
+            return Err(invalid());
+        }
+        if parts.peek().is_none() {
+            let node = parent.create_with(
+                part,
+                InodeType::File,
+                Permissions {
+                    owner: Default::default(),
+                    mode,
+                },
+            )?;
+            if node.write_at(0, VmReader::from(bytes).to_fallible())? != bytes.len() {
+                return Err(Error::new(Errno::EIO));
+            }
+            return Ok(node);
+        }
+        parent = match parent.lookup(part) {
+            Ok(node) => node,
+            Err(e) if e.code == Errno::ENOENT => parent.create(part, InodeType::Directory)?,
+            Err(e) => return Err(e),
+        };
+    }
+    Err(invalid())
+}
+
 // Static libc programs initialize TLS from the program headers supplied by Process.
 fn run_process(
     request: &Request<'_>,
@@ -81,7 +127,35 @@ fn run_process(
     let cwd = core::str::from_utf8(request.file(b"cwd")?).ok()?;
     let path = request.file(b"program_path")?;
 
-    let mut dir = fs::ROOT.get()?.root_inode();
+    let root = fs::ROOT.get()?.root_inode();
+    for name in ["ram", "tmp"] {
+        root.create_with(
+            name,
+            InodeType::Directory,
+            Permissions {
+                owner: cred,
+                mode: 0o755,
+            },
+        )
+        .ok()?;
+    }
+    // Supply a home directory for libc account lookup without changing argv or env.
+    let account = alloc::format!("user:x:{}:{}:user:/ram:/bin/sh\n", cred.uid, cred.gid);
+    install_file("/etc/passwd", account.as_bytes(), 0o644).ok()?;
+    for (key, data) in request.items() {
+        if let Some(raw) = key.strip_prefix(b"file:") {
+            let dest = core::str::from_utf8(raw).ok()?;
+            let mode = if dest.starts_with("/bin/") {
+                0o755
+            } else {
+                0o644
+            };
+            install_file(dest, data, mode).ok()?;
+        }
+    }
+    let path_str = core::str::from_utf8(path).ok()?;
+    install_file(path_str, program, 0o755).ok()?;
+    let mut dir = root.clone();
     for name in cwd.split('/').filter(|s| !s.is_empty()) {
         dir = match dir.lookup(name) {
             Ok(node) if node.typ() == InodeType::Directory => node,
@@ -108,6 +182,16 @@ fn run_process(
         FsContext::new(cred, dir),
     )
     .ok()?;
+    if let Some(data) = request.file(b"stdin") {
+        let node = install_file("/.stdin", data, 0o400).ok()?;
+        root.unlink(".stdin", false).ok()?;
+        let input = fs::util::FileInode::open(node, true, false, false);
+        let mut table = process.file_table();
+        table.close(0)?;
+        table
+            .insert(fs::file_table::FileEntry::new(alloc::sync::Arc::new(input)))
+            .ok()?;
+    }
     process.run();
     let status = process.join();
     Some(if status & 127 == 0 {
@@ -200,6 +284,8 @@ fn prepare_fs(
     request: &Request<'_>,
 ) -> crate::error::Result<Option<alloc::sync::Arc<crate::fs::ext4::Mount>>> {
     use crate::fs::{self, FileSystem};
+    // Course applications and Ext4 share the platform wall clock.
+    crate::drivers::rtc::init()?;
     let ram = fs::ramfs::RamFS::new();
     let mut mount = None;
     match crate::drivers::blk::BlockDevice::open() {
