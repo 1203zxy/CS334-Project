@@ -17,7 +17,11 @@ const DRIVER_OK: u32 = 4;
 const FEATURES_OK: u32 = 8;
 const ACK_DRIVER: u32 = 3;
 const STATUS: usize = 0x70;
-const BUFFER: usize = 4096;
+// Keep the rings and the request in the same two contiguous DMA pages.
+// Reserve room for the used ring header, entries and optional event index.
+const BUFFER: usize = 1024;
+const BUFFER_SIZE: usize = 2 * PAGE_SIZE - BUFFER;
+const _: () = assert!(USED + 6 + 8 * QUEUE_SIZE as usize <= BUFFER);
 const AVAIL: usize = 256;
 const USED: usize = 512;
 const DESCRIPTOR_BYTES: usize = 16;
@@ -73,7 +77,7 @@ impl Queue {
         }
         let mut writable_bytes = 0;
         for (i, buffer) in buffers.iter().enumerate() {
-            if buffer.len == 0 || buffer.offset.checked_add(buffer.len).is_none_or(|end| end > PAGE_SIZE) {
+            if buffer.len == 0 || buffer.offset.checked_add(buffer.len).is_none_or(|end| end > BUFFER_SIZE) {
                 return Err(Error::Bounds);
             }
             let next = i + 1 < buffers.len();
@@ -196,14 +200,14 @@ impl Device {
     }
 
     pub(super) fn put(&self, queue: usize, offset: usize, bytes: &[u8]) -> Result<()> {
-        if offset.checked_add(bytes.len()).is_none_or(|end| end > PAGE_SIZE) {
+        if offset.checked_add(bytes.len()).is_none_or(|end| end > BUFFER_SIZE) {
             return Err(Error::Bounds);
         }
         self.queues[queue].dma.write_bytes(BUFFER + offset, bytes).map_err(|_| Error::Io)
     }
 
     pub(super) fn get(&self, queue: usize, offset: usize, bytes: &mut [u8]) -> Result<()> {
-        if offset.checked_add(bytes.len()).is_none_or(|end| end > PAGE_SIZE) {
+        if offset.checked_add(bytes.len()).is_none_or(|end| end > BUFFER_SIZE) {
             return Err(Error::Bounds);
         }
         self.queues[queue].dma.read_bytes(BUFFER + offset, bytes).map_err(|_| Error::Io)

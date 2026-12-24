@@ -23,4 +23,4 @@ scripts/selftest.sh compat --group identity
 
 在 `results/ext4-reboot-*/` 查看 write.log、read.log、sync.trace、write.fsck 和 read.fsck。跟踪记录验证宿主机对镜像的同步成功，不能据此推断每个系统调用与宿主机刷盘一一对应。兼容用例串口日志应包含 `VFS /disk backend=ext4 virtio-blk`。
 
-本轮覆盖正常卸载后的持久化。异常断电恢复、符号链接和 SQLite 事务仍需单独验证。
+本轮覆盖正常卸载后的持久化。SQLite 事务、同步、性能数据及权限回归见[SQLite 性能与存储复验](B性能与安全复验.md)。异常断电恢复和符号链接仍需单独验证。

@@ -14,7 +14,15 @@ use virtio::{Buffer, Device};
 pub(crate) use virtio::Error;
 
 type Result<T> = core::result::Result<T, Error>;
-const SECTOR: usize = 512;
+pub(crate) const SECTOR: usize = 512;
+pub(crate) const MAX_TRANSFER: usize = 4096;
+
+enum Request<'a> {
+    Read(&'a mut [u8]),
+    Write(&'a [u8]),
+    Flush,
+}
+
 const TEST_SECTOR: u64 = 8;
 const PATTERN: [u8; SECTOR] = {
     let mut data = [0; SECTOR];
@@ -43,27 +51,41 @@ impl Block {
 
     /// Read one 512-byte sector. Length and capacity errors are rejected before DMA.
     pub(crate) fn read_sector(&mut self, sector: u64, data: &mut [u8]) -> Result<()> {
-        self.request(0, sector, Some(data))
+        if data.len() != SECTOR {
+            return Err(Error::Bounds);
+        }
+        self.read_sectors(sector, data)
     }
 
     /// Write one sector from the caller's slice.
     pub(crate) fn write_sector(&mut self, sector: u64, data: &[u8]) -> Result<()> {
-        let mut bounce = [0; SECTOR];
-        if data.len() != bounce.len() {
+        if data.len() != SECTOR {
             return Err(Error::Bounds);
         }
-        bounce.copy_from_slice(data);
-        self.request(1, sector, Some(&mut bounce))
+        self.write_sectors(sector, data)
+    }
+
+    pub(crate) fn read_sectors(&mut self, sector: u64, data: &mut [u8]) -> Result<()> {
+        self.request(sector, Request::Read(data))
+    }
+
+    pub(crate) fn write_sectors(&mut self, sector: u64, data: &[u8]) -> Result<()> {
+        self.request(sector, Request::Write(data))
     }
 
     /// Issue VIRTIO_BLK_T_FLUSH and wait for its status.
     pub(crate) fn flush(&mut self) -> Result<()> {
-        self.request(4, 0, None)
+        self.request(0, Request::Flush)
     }
 
-    fn request(&mut self, kind: u32, sector: u64, data: Option<&mut [u8]>) -> Result<()> {
-        if let Some(ref buffer) = data
-            && (buffer.len() != SECTOR || sector >= self.capacity)
+    fn request(&mut self, sector: u64, request: Request<'_>) -> Result<()> {
+        let (kind, len) = match &request {
+            Request::Read(buf) => (0u32, buf.len()),
+            Request::Write(buf) => (1, buf.len()),
+            Request::Flush => (4, 0),
+        };
+        if kind != 4 && (len == 0 || len > MAX_TRANSFER || len % SECTOR != 0
+            || sector.checked_add((len / SECTOR) as u64).is_none_or(|end| end > self.capacity))
         {
             return Err(Error::Bounds);
         }
@@ -74,17 +96,17 @@ impl Block {
         self.device.put(0, 16, &[0xff])?;
         let head = Buffer::input(0, 16);
         let status = Buffer::output(16, 1);
-        let expected = match data.as_ref() {
-            Some(_) if kind == 0 => {
-                self.device.submit(0, &[head, Buffer::output(32, SECTOR), status])?;
-                SECTOR + 1
+        let expected = match &request {
+            Request::Read(_) => {
+                self.device.submit(0, &[head, Buffer::output(32, len), status])?;
+                len + 1
             }
-            Some(buffer) => {
+            Request::Write(buffer) => {
                 self.device.put(0, 32, buffer)?;
-                self.device.submit(0, &[head, Buffer::input(32, SECTOR), status])?;
+                self.device.submit(0, &[head, Buffer::input(32, len), status])?;
                 1
             }
-            None => {
+            Request::Flush => {
                 self.device.submit(0, &[head, status])?;
                 1
             }
@@ -101,7 +123,7 @@ impl Block {
         if completed != expected {
             return Err(Error::Protocol);
         }
-        if kind == 0 && let Some(buffer) = data {
+        if let Request::Read(buffer) = request {
             self.device.get(0, 32, buffer)?;
         }
         Ok(())
@@ -111,7 +133,14 @@ impl Block {
 fn block(mode: &str) -> Result<()> {
     let mut block = Block::open()?;
     let mut before = [0u8; SECTOR];
-    if block.read_sector(TEST_SECTOR, &mut before[..SECTOR - 1]) != Err(Error::Bounds)
+    let mut multi = [0u8; MAX_TRANSFER + SECTOR];
+    if block.read_sectors(0, &mut []) != Err(Error::Bounds)
+        || block.read_sectors(0, &mut multi) != Err(Error::Bounds)
+        || block.read_sectors(0, &mut multi[..SECTOR + 1]) != Err(Error::Bounds)
+        || block.read_sectors(u64::MAX, &mut multi[..MAX_TRANSFER]) != Err(Error::Bounds)
+        || block.read_sectors(block.capacity.saturating_sub(1), &mut multi[..MAX_TRANSFER])
+            != Err(Error::Bounds)
+        || block.read_sector(TEST_SECTOR, &mut before[..SECTOR - 1]) != Err(Error::Bounds)
         || block.read_sector(block.capacity, &mut before) != Err(Error::Bounds)
     {
         return Err(Error::Protocol);

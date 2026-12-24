@@ -58,32 +58,51 @@ impl Locks {
                     Some(Err(Error::new(Errno::EAGAIN)))
                 };
             }
-            // Replace only the caller's overlapping intervals, preserving both tails.
-            let mut tails = Vec::new();
+            // Each owner has disjoint ranges, so at most two tails survive.
+            // Merge adjacent locks too: F_GETLK reports the whole blocking range.
+            let mut merged = request;
+            let (mut left, mut right) = (None, None);
+            let mut relaxed = false;
             held.retain(|&l| {
-                if l.pid != request.pid || !l.overlaps(request) {
+                if l.pid != request.pid {
                     return true;
                 }
+                if !unlock
+                    && l.exclusive == request.exclusive
+                    && l.start <= request.end
+                    && request.start <= l.end
+                {
+                    merged.start = merged.start.min(l.start);
+                    merged.end = merged.end.max(l.end);
+                    return false;
+                }
+                if !l.overlaps(request) {
+                    return true;
+                }
+                relaxed |= unlock || l.exclusive;
                 if l.start < request.start {
-                    tails.push(RangeLock {
+                    left = Some(RangeLock {
                         end: request.start,
                         ..l
-                    })
+                    });
                 }
                 if l.end > request.end {
-                    tails.push(RangeLock {
+                    right = Some(RangeLock {
                         start: request.end,
                         ..l
-                    })
+                    });
                 }
                 false
             });
-            held.extend(tails);
+            held.extend(left);
+            held.extend(right);
             if !unlock {
-                held.push(request)
+                held.push(merged);
             }
             drop(held);
-            self.changed.wake_all();
+            if relaxed {
+                self.changed.wake_all();
+            }
             Some(Ok(None))
         };
         self.changed.wait_until(try_lock)

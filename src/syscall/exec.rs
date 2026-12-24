@@ -1,7 +1,7 @@
 use alloc::{sync::Arc, vec::Vec};
 use ostd::{
     arch::cpu::context::UserContext,
-    mm::{Vaddr, VmWriter},
+    mm::{FallibleVmRead, PAGE_SIZE, Vaddr, VmWriter},
 };
 
 use crate::{
@@ -14,19 +14,31 @@ use crate::{
 
 pub(super) fn user_string(space: &MemorySpace, addr: Vaddr, max: usize) -> Result<Vec<u8>> {
     let mut value = Vec::new();
-    for index in 0..max {
+    let mut buf = [0u8; 64];
+    while value.len() < max {
         let address = addr
-            .checked_add(index)
-            .ok_or_else(|| Error::new(Errno::EFAULT))?;
-        let byte = space
+            .checked_add(value.len())
+            .ok_or(Error::new(Errno::EFAULT))?;
+        // A NUL in the last byte of a mapped page must not fault on the next page.
+        let n = buf
+            .len()
+            .min(max - value.len())
+            .min(PAGE_SIZE - address % PAGE_SIZE);
+        let mut reader = space
             .vm_space()
-            .reader(address, 1)
-            .and_then(|mut reader| reader.read_val::<u8>())
+            .reader(address, n)
             .map_err(|_| Error::new(Errno::EFAULT))?;
-        if byte == 0 {
+        let copied = reader
+            .read_fallible(&mut VmWriter::from(&mut buf[..n]))
+            .unwrap_or_else(|(_, copied)| copied);
+        if let Some(end) = buf[..copied].iter().position(|&b| b == 0) {
+            value.extend_from_slice(&buf[..end]);
             return Ok(value);
         }
-        value.push(byte);
+        if copied < n {
+            return Err(Error::new(Errno::EFAULT));
+        }
+        value.extend_from_slice(&buf[..n]);
     }
     Err(Error::new(Errno::ENAMETOOLONG))
 }
