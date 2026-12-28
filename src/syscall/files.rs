@@ -282,6 +282,21 @@ pub(super) fn dispatch(n: usize, args: [usize; 6], p: &Process) -> Result<Syscal
             0
         }
         62 => file(p, a)?.seek(b as isize, c)?,
+        78 => {
+            // readlinkat takes a signed int size and never appends a NUL.
+            let size = d as i32;
+            if size <= 0 {
+                return Err(invalid());
+            }
+            let node = lookup(p, a, b)?;
+            if node.typ() != InodeType::SymbolLink {
+                return Err(invalid());
+            }
+            let target = node.read_link()?;
+            let len = target.len().min(size as usize);
+            copyout(p, c, &target.as_bytes()[..len])?;
+            len
+        }
         79 | 80 => {
             if n == 80 {
                 stat(p, inode(p, a)?, b)?

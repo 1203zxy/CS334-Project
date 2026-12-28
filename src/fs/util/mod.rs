@@ -22,6 +22,11 @@ impl FileInode {
     }
 }
 impl FileLike for FileInode {
+    fn poll_ready(&self, events: i16) -> i16 {
+        // Regular file I/O does not wait for a peer, even at EOF.
+        events & (super::POLLIN | super::POLLOUT)
+    }
+
     fn read(&self, writer: ostd::mm::VmWriter) -> Result<usize> {
         if !self.readable {
             return Err(Error::new(Errno::EBADF));

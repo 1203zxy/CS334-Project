@@ -405,7 +405,19 @@ impl Inode for Node {
         Ok(n)
     }
     fn read_link(&self) -> Result<String> {
-        Err(Error::new(Errno::ENOSYS))
+        if self.kind != InodeType::SymbolLink {
+            return Err(Error::new(Errno::EINVAL));
+        }
+        let mut state = self.mount.0.lock();
+        let size = state.volume.inode(self.number)?.size as usize;
+        if size >= 4096 {
+            return Err(Error::new(Errno::ENAMETOOLONG));
+        }
+        let mut bytes = vec![0; size];
+        if state.volume.read_inode(self.number, 0, &mut bytes)? != size {
+            return Err(Error::new(Errno::EIO));
+        }
+        String::from_utf8(bytes).map_err(|_| Error::new(Errno::EIO))
     }
     fn write_link(&self, _: &str) -> Result<()> {
         Err(Error::new(Errno::ENOSYS))

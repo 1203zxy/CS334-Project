@@ -26,6 +26,7 @@ def main(kernel=KERNEL):
                 "tests/child.txt": f"child:{token}\n",
                 "course/session.jsonl": '{"fixture":"' + token + '"}\n{"step":2}\n'}
     (seed / "tests/seed.txt").write_text(expected["tests/seed.txt"])
+    (seed / "tests/seed-link").symlink_to("seed.txt")
     disk = out / "volume.raw"
     with disk.open("xb") as stream:
         stream.truncate(32 * 1024**2)
@@ -33,7 +34,7 @@ def main(kernel=KERNEL):
                     "-d", seed, disk], check=True)
     owners = out / "owners.txt"
     owners.write_text("".join(f"set_inode_field /{path.relative_to(seed)} {field} 1000\n"
-                              for path in seed.rglob("*") for field in ("uid", "gid")))
+                              for path in seed.rglob("*") if not path.is_symlink() for field in ("uid", "gid")))
     subprocess.run(["debugfs", "-w", "-f", owners, disk], check=True, stdout=subprocess.DEVNULL)
     shell = load_resource(ROOT / "resources", "bin/busybox")
     if shell != (ROOT / "resources/agent/sh").read_bytes():

@@ -3,6 +3,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -51,6 +52,17 @@ static int security(const char *dir) {
     CHECK(!chmod("private", 0700) && !rmdir("private"));
     int fd = open("guard", O_CREAT|O_EXCL|O_RDWR, 0600);
     CHECK(fd >= 0 && write(fd, "data", 4) == 4);
+    // At EOF a regular file is still ready. Only report requested events.
+    struct pollfd p = {.fd=fd, .events=POLLIN|POLLOUT};
+    CHECK(poll(&p, 1, 0) == 1 && p.revents == (POLLIN|POLLOUT));
+    p.events = POLLIN;
+    CHECK(poll(&p, 1, 0) == 1 && p.revents == POLLIN);
+    p.events = 0;
+    CHECK(poll(&p, 1, 0) == 0 && p.revents == 0);
+    char target[16] = "unchanged";
+    CHECK(readlinkat(AT_FDCWD, "guard", target, sizeof target) == -1 && errno == EINVAL);
+    CHECK(readlinkat(AT_FDCWD, "absent", target, sizeof target) == -1 && errno == ENOENT);
+    CHECK(!strcmp(target, "unchanged"));
     CHECK(!fchmod(fd, 0400));
     CHECK(open("guard", O_WRONLY|O_TRUNC) == -1 && errno == EACCES);
     CHECK(unlink("guard/") == -1 && errno == ENOTDIR);
@@ -88,6 +100,11 @@ int main(int argc, char **argv) {
     snprintf(child, sizeof child, "child:%s\n", token);
     snprintf(records, sizeof records, "{\"fixture\":\"%s\"}\n{\"step\":2}\n", token);
     CHECK(!verify("seed.txt", seed));
+    char link[16];
+    memset(link, '#', sizeof link);
+    CHECK(readlinkat(AT_FDCWD, "seed-link", link, 3) == 3 && !memcmp(link, "see#", 4));
+    CHECK(readlinkat(AT_FDCWD, "seed-link", link, sizeof link) == 8);
+    CHECK(!memcmp(link, "seed.txt#", 9));
     if (!strcmp(argv[1], "write")) {
         CHECK(!security("/ram") && !security("/disk/tests"));
         int fd = open("result.txt", O_CREAT|O_EXCL|O_WRONLY, 0600);
