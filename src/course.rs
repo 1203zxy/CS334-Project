@@ -5,6 +5,11 @@ use crate::user::{self, LoadError, Stop};
 use alloc::vec::Vec;
 use ostd::boot::boot_info;
 
+const LD_LINUX: &[u8] = include_bytes!("../resources/agent/gnu/ld-linux-riscv64-lp64d.so.1");
+const LIBC: &[u8] = include_bytes!("../resources/agent/gnu/libc.so.6");
+const LIBM: &[u8] = include_bytes!("../resources/agent/gnu/libm.so.6");
+const LIBGCC: &[u8] = include_bytes!("../resources/agent/gnu/libgcc_s.so.1");
+
 pub(crate) struct Request<'a> {
     files: &'a [u8],
 }
@@ -81,17 +86,28 @@ fn install_file(
             return Err(invalid());
         }
         if parts.peek().is_none() {
-            let node = parent.create_with(
-                part,
-                InodeType::File,
-                Permissions {
-                    owner: Default::default(),
-                    mode,
-                },
-            )?;
+            let node = match parent.lookup(part) {
+                Ok(node) => {
+                    if node.typ() == InodeType::Directory {
+                        return Err(Error::new(Errno::EISDIR));
+                    }
+                    let _ = node.truncate(0);
+                    node
+                }
+                Err(e) if e.code == Errno::ENOENT => parent.create_with(
+                    part,
+                    InodeType::File,
+                    Permissions {
+                        owner: Default::default(),
+                        mode,
+                    },
+                )?,
+                Err(e) => return Err(e),
+            };
             if node.write_at(0, VmReader::from(bytes).to_fallible())? != bytes.len() {
                 return Err(Error::new(Errno::EIO));
             }
+            let _ = node.chmod(mode);
             return Ok(node);
         }
         parent = match parent.lookup(part) {
@@ -101,6 +117,24 @@ fn install_file(
         };
     }
     Err(invalid())
+}
+
+fn install_runtime(cred: crate::fs::access::Credentials) -> crate::error::Result<()> {
+    let libraries = [
+        ("/lib/ld-linux-riscv64-lp64d.so.1", LD_LINUX),
+        ("/lib/libc.so.6", LIBC),
+        ("/lib/libm.so.6", LIBM),
+        ("/lib/libgcc_s.so.1", LIBGCC),
+        ("/lib/riscv64-linux-gnu/ld-linux-riscv64-lp64d.so.1", LD_LINUX),
+        ("/lib/riscv64-linux-gnu/libc.so.6", LIBC),
+        ("/lib/riscv64-linux-gnu/libm.so.6", LIBM),
+        ("/lib/riscv64-linux-gnu/libgcc_s.so.1", LIBGCC),
+    ];
+    let _ = cred;
+    for (path, bytes) in libraries {
+        install_file(path, bytes, 0o755)?;
+    }
+    Ok(())
 }
 
 // Static libc programs initialize TLS from the program headers supplied by Process.
@@ -145,7 +179,7 @@ fn run_process(
     for (key, data) in request.items() {
         if let Some(raw) = key.strip_prefix(b"file:") {
             let dest = core::str::from_utf8(raw).ok()?;
-            let mode = if dest.starts_with("/bin/") {
+            let mode = if dest.starts_with("/bin/") || dest.starts_with("/opt/final/bin/") {
                 0o755
             } else {
                 0o644
@@ -153,6 +187,7 @@ fn run_process(
             install_file(dest, data, mode).ok()?;
         }
     }
+    install_runtime(cred).ok()?;
     let path_str = core::str::from_utf8(path).ok()?;
     install_file(path_str, program, 0o755).ok()?;
     let mut dir = root.clone();
@@ -213,14 +248,23 @@ fn execute(request: &Request<'_>, nonce: &str, case: &str) -> Outcome {
     };
     let args = split(b"argv");
     let env = split(b"env");
-    // Only the full process adapter needs a filesystem. Standalone ABI
-    // probes run without a mounted namespace or a formatted disk.
-    let image = user::load_args(program, &args, &env);
-    let mount = if matches!(image, Err(LoadError::TlsSegment)) {
-        prepare_fs(request)
-    } else {
-        Ok(None)
-    };
+
+    // The ABI probe intentionally uses the kernel's minimal user-mode probe
+    // loader and does not need a filesystem. Every real application and
+    // compatibility case runs as a process.
+    if case == "abi" {
+        let image = user::load_args(program, &args, &env);
+        ostd::early_println!("COURSE {} {} begin", nonce, case);
+        return match image {
+            Ok(image) => match image.run() {
+                Stop::Exit(code) => Outcome::Exit(code),
+                _ => Outcome::Fault,
+            },
+            Err(error) => Outcome::Load(error),
+        };
+    }
+
+    let mount = prepare_fs(request);
     match &mount {
         Err(e) => ostd::early_println!("VFS mount failed {:?}", e.code),
         Ok(Some(_)) => ostd::early_println!("VFS /disk backend=ext4 virtio-blk"),
@@ -230,16 +274,7 @@ fn execute(request: &Request<'_>, nonce: &str, case: &str) -> Outcome {
     let Ok(disk) = mount else {
         return Outcome::Fault;
     };
-    let outcome = match image {
-        Err(LoadError::TlsSegment) => {
-            run_process(request, program, &args, &env).unwrap_or(Outcome::Fault)
-        }
-        Err(error) => Outcome::Load(error),
-        Ok(image) => match image.run() {
-            Stop::Exit(code) => Outcome::Exit(code),
-            _ => Outcome::Fault,
-        },
-    };
+    let outcome = run_process(request, program, &args, &env).unwrap_or(Outcome::Fault);
     if let Some(disk) = disk {
         if let Err(e) = disk.unmount() {
             ostd::early_println!("VFS unmount failed {:?}", e.code);

@@ -169,6 +169,7 @@ fn primary() {
         shell.run();
         shell.join();
     }
+    crate::console::init();
     crate::course::probe();
     ostd::early_println!("FINAL poweroff");
     poweroff(ExitCode::Success);

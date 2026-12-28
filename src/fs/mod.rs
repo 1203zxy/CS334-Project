@@ -16,7 +16,9 @@ use crate::error::{Errno, Error, Result};
 use core::{ffi::CStr, time::Duration};
 
 use alloc::{boxed::Box, string::String, sync::Arc};
-pub use file::{FileLike, Stderr, Stdin, Stdout};
+pub use file::{
+    FileLike, Stderr, Stdin, Stdout, POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT,
+};
 use ostd::{
     early_println,
     mm::{VmReader, VmWriter},

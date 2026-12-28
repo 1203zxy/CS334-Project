@@ -12,7 +12,7 @@ enum Status {
 ///
 /// ```
 /// 0-31: Status (0: Uninit, 1: Runnable, 2: Zombie)
-/// 32-63: Exit code (if status is Zombie)
+/// 32-63: Wait status (if status is Zombie)
 /// ```
 pub struct ProcessStatus(AtomicU64);
 
@@ -21,10 +21,11 @@ impl ProcessStatus {
         ProcessStatus(AtomicU64::new(Status::Uninit as u64))
     }
 
-    pub fn exit(&self, exit_code: u32) {
-        let status = self.get_status();
-        assert!(status == Status::Runnable);
-        let value = (Status::Zombie as u64) | ((exit_code as u64) << 32);
+    /// Stores the raw wait status (see `waitpid(2)` encoding).
+    pub fn exit(&self, status: u32) {
+        let current = self.get_status();
+        assert!(current == Status::Runnable);
+        let value = (Status::Zombie as u64) | ((status as u64) << 32);
         self.0.store(value, Ordering::SeqCst);
     }
 

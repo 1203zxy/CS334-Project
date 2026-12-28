@@ -6,11 +6,13 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 use alloc::boxed::Box;
 use alloc::collections::btree_map::BTreeMap;
+use alloc::string::ToString;
 use alloc::sync::{Arc, Weak};
-use log::{debug, info};
+use alloc::vec::Vec;
+use log::debug;
 use ostd::arch::cpu::context::UserContext;
 use ostd::arch::cpu::context::{CpuException, FpuContext};
-use ostd::early_println;
+use ostd::mm::VmWriter;
 use ostd::sync::{Mutex, MutexGuard, WaitQueue};
 use ostd::task::{Task, TaskOptions};
 use ostd::user::{ReturnReason, UserMode, UserModeHooks};
@@ -36,6 +38,49 @@ pub fn current_process() -> Arc<Process> {
         .upgrade()
         .unwrap()
         .clone()
+}
+
+pub fn process_count() -> usize {
+    PROCESS_TABLE.lock().len()
+}
+
+/// Read the ELF interpreter image named by PT_INTERP, if the program has one.
+fn interpreter_image(
+    binary: &[u8],
+    fs: &crate::fs::access::FsContext,
+) -> Result<Option<Vec<u8>>> {
+    let Some(path) = elf::interp_path(binary)? else {
+        return Ok(None);
+    };
+    let name = core::str::from_utf8(&path).map_err(|_| Error::new(Errno::ENOENT))?;
+    let root = crate::fs::ROOT
+        .get()
+        .ok_or_else(|| Error::new(Errno::ENODEV))?
+        .root_inode();
+    let path = crate::fs::util::PathString::for_user(name.to_string(), fs.cred);
+    let node = path.lookup(root)?;
+    let size = node.size()?;
+    if size == 0 || size > 64 * 1024 * 1024 {
+        return Err(Error::new(Errno::ENOEXEC));
+    }
+    let mut raw = Vec::new();
+    raw.try_reserve_exact(size)
+        .map_err(|_| Error::new(Errno::ENOMEM))?;
+    raw.resize(size, 0);
+    if node.read_at(0, VmWriter::from(raw.as_mut_slice()).to_fallible())? != size {
+        return Err(Error::new(Errno::EIO));
+    }
+    Ok(Some(raw))
+}
+
+fn heap_base(binary: &[u8]) -> usize {
+    // ET_DYN images are loaded at PIE_BASE (0x2000_0000); keep the heap
+    // above the largest possible PIE image. ET_EXEC images use the fixed heap.
+    if binary.len() >= 18 && binary[16] == 3 && binary[17] == 0 {
+        0x2400_0000
+    } else {
+        0x1000_0000
+    }
 }
 
 pub struct Process {
@@ -78,7 +123,16 @@ impl Process {
         binary: &[u8], path: &[u8], args: &[alloc::vec::Vec<u8>],
         env: &[alloc::vec::Vec<u8>], fs: crate::fs::access::FsContext,
     ) -> Result<Arc<Self>> {
-        let (memory_space, user_context) = elf::create_user_space(binary, path, args, env, fs.cred)?;
+        let interpreter = interpreter_image(binary, &fs)?;
+        let (memory_space, user_context) = elf::create_user_space(
+            binary,
+            interpreter.as_deref(),
+            path,
+            args,
+            env,
+            (fs.cred.uid, fs.cred.uid, fs.cred.gid, fs.cred.gid),
+        )?;
+        let heap = UserHeap::new_with_base(heap_base(binary), 64 * 1024 * 1024);
 
         let process = Arc::new(Process {
             fs,
@@ -87,7 +141,7 @@ impl Process {
             task: Once::new(),
             fpu: Mutex::new(FpuContext::new()),
             memory_space: Mutex::new(Arc::new(memory_space)),
-            heap: UserHeap::new(),
+            heap,
             parent_process: Mutex::new(Weak::new()),
             children: Mutex::new(BTreeMap::new()),
             wait_children_queue: WaitQueue::new(),
@@ -143,33 +197,43 @@ impl Process {
 
     pub fn exec(&self, binary: &[u8], path: &[u8], args: &[alloc::vec::Vec<u8>],
                 env: &[alloc::vec::Vec<u8>]) -> Result<UserContext> {
-        let (mut_space, context) = elf::create_user_space(binary, path, args, env, self.fs.cred)?;
+        let interpreter = interpreter_image(binary, &self.fs)?;
+        let (mut_space, context) = elf::create_user_space(
+            binary,
+            interpreter.as_deref(),
+            path,
+            args,
+            env,
+            (self.fs.cred.uid, self.fs.cred.uid, self.fs.cred.gid, self.fs.cred.gid),
+        )?;
         let space = Arc::new(mut_space);
         space.vm_space().activate();
         *self.memory_space.lock() = space;
-        self.heap.reset();
+        self.heap.reset_to(heap_base(binary), 64 * 1024 * 1024);
         *self.fpu.lock() = FpuContext::new();
         Ok(context)
     }
 
-    pub fn wait(&self, wait_pid: i32) -> Result<(Pid, u32)> {
-        let wait_pid = if wait_pid == -1 {
+    pub fn wait(&self, wait_pid: i32, options: i32) -> Result<Option<(Pid, u32)>> {
+        let wait_pid = if wait_pid <= 0 {
             None
         } else {
-            Some(wait_pid.abs() as Pid)
+            Some(wait_pid as Pid)
         };
 
-        let res = self.try_wait(wait_pid);
-
-        match res {
-            Ok((pid, exit_code)) => return Ok((pid as Pid, exit_code)),
-            Err(err) if err.code == Errno::EAGAIN => {}
+        match self.try_wait(wait_pid) {
+            Ok((pid, exit_code)) => return Ok(Some((pid as Pid, exit_code))),
+            Err(err) if err.code == Errno::EAGAIN => {
+                if options & 1 != 0 {
+                    return Ok(None);
+                }
+            }
             Err(err) => return Err(err),
         }
 
         // No child exit, waiting...
         let wait_queue = &self.wait_children_queue;
-        Ok(wait_queue.wait_until(|| self.try_wait(wait_pid).ok()))
+        Ok(Some(wait_queue.wait_until(|| self.try_wait(wait_pid).ok())))
     }
 
     pub fn reparent_children_to_init(&self) {
@@ -197,6 +261,9 @@ impl Process {
     }
 
     pub fn exit(&self, exit_code: u32) {
+        if self.status.is_zombie() {
+            return;
+        }
         {
             let mut table = self.file_table.lock();
             table.release_locks(self.pid(), false);
@@ -311,11 +378,16 @@ fn create_user_task(process: &Arc<Process>, user_context: Box<UserContext>) -> A
                             crate::mm::page_fault_handler(&process, address, riscv::register::scause::Exception::LoadPageFault).is_ok(),
                         CpuException::StorePageFault(address) =>
                             crate::mm::page_fault_handler(&process, address, riscv::register::scause::Exception::StorePageFault).is_ok(),
+                        CpuException::InstructionPageFault(address) =>
+                            crate::mm::page_fault_handler(&process, address, riscv::register::scause::Exception::InstructionPageFault).is_ok(),
                         _ => false,
                     };
                     if !handled {
-                        let signal = if matches!(exception, CpuException::IllegalInstruction(_)) { 4 } else { 11 };
-                        early_println!("LAB14 task {} fault {:?}", process.pid(), exception);
+                        let signal = match exception {
+                            CpuException::IllegalInstruction(_) => 4,
+                            CpuException::Breakpoint => 5,
+                            _ => 11,
+                        };
                         process.exit(signal);
                     }
                 }

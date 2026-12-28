@@ -9,17 +9,23 @@ use super::current_process;
 
 #[derive(Debug)]
 pub struct UserHeap {
-    base: Vaddr,
+    base: AtomicUsize,
     limit: usize,
     current_end: AtomicUsize,
+    mapped_end: AtomicUsize,
 }
 
 impl UserHeap {
     pub fn new() -> Self {
+        Self::new_with_base(0x1000_0000, 64 * 1024 * 1024)
+    }
+
+    pub fn new_with_base(base: Vaddr, limit: usize) -> Self {
         Self {
-            base: 0x1000_0000,
-            limit: 1024 * PAGE_SIZE,
-            current_end: AtomicUsize::new(0x1000_0000),
+            base: AtomicUsize::new(base),
+            limit,
+            current_end: AtomicUsize::new(base),
+            mapped_end: AtomicUsize::new(base),
         }
     }
 
@@ -28,23 +34,43 @@ impl UserHeap {
     }
 
     pub fn reset(&self) {
-        self.current_end.store(self.base, Ordering::Release);
+        let base = self.base.load(Ordering::Acquire);
+        self.current_end.store(base, Ordering::Release);
+        self.mapped_end.store(base, Ordering::Release);
+    }
+
+    pub fn reset_to(&self, base: Vaddr, limit: usize) {
+        self.base.store(base, Ordering::Release);
+        self.current_end.store(base, Ordering::Release);
+        self.mapped_end.store(base, Ordering::Release);
+        let _ = limit;
     }
 
     pub fn base(&self) -> Vaddr {
-        self.base
+        self.base.load(Ordering::Acquire)
+    }
+
+    pub fn limit(&self) -> usize {
+        self.limit
     }
 
     pub fn brk(&self, new_end: Option<Vaddr>) -> Option<Vaddr> {
         match new_end {
             Some(new_end) => {
                 let process = current_process();
+                let base = self.base.load(Ordering::Acquire);
                 let current_end = self.current_end.load(Ordering::Acquire);
-                if new_end > self.base + self.limit || new_end < self.base { return None; }
-                if new_end <= current_end {
-                    return Some(current_end);
+                if new_end > base + self.limit || new_end < base {
+                    return None;
                 }
-                let old_vaddr = current_end.align_up(PAGE_SIZE);
+                if new_end <= current_end {
+                    self.current_end.store(new_end, Ordering::Release);
+                    return Some(new_end);
+                }
+                // Pages below the high-water mark stay mapped when brk shrinks;
+                // only newly reached pages are mapped on a later grow.
+                let mapped_end = self.mapped_end.load(Ordering::Acquire);
+                let old_vaddr = mapped_end.align_up(PAGE_SIZE);
                 let new_vaddr = new_end.align_up(PAGE_SIZE);
 
                 if new_vaddr > old_vaddr {
@@ -52,6 +78,7 @@ impl UserHeap {
                     process
                         .memory_space()
                         .map(VmArea::new(old_vaddr, pages, PageFlags::RW));
+                    self.mapped_end.store(new_vaddr, Ordering::Release);
                 }
                 self.current_end.store(new_end, Ordering::Release);
                 Some(new_end)
@@ -70,9 +97,10 @@ impl Default for UserHeap {
 impl Clone for UserHeap {
     fn clone(&self) -> Self {
         Self {
-            base: self.base,
+            base: AtomicUsize::new(self.base.load(Ordering::Acquire)),
             limit: self.limit,
             current_end: AtomicUsize::new(self.current_end.load(Ordering::Relaxed)),
+            mapped_end: AtomicUsize::new(self.mapped_end.load(Ordering::Relaxed)),
         }
     }
 }

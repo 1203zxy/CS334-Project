@@ -28,6 +28,15 @@ impl FileEntry {
     pub fn file(&self) -> &Arc<dyn FileLike> {
         &self.file
     }
+    pub fn clone_entry(&self) -> Self {
+        self.clone()
+    }
+    pub fn readable(&self) -> bool {
+        self.file.access_flags() & 3 != 1
+    }
+    pub fn writable(&self) -> bool {
+        self.file.access_flags() & 3 != 0
+    }
 }
 #[derive(Clone, Default)]
 pub struct FileTable {

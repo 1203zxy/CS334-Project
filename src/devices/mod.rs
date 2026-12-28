@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-mod virtio;
+pub(crate) mod virtio;
 
 use core::sync::atomic::{AtomicU32, Ordering};
 use ostd::{
