@@ -162,9 +162,10 @@ fn primary() {
         cpus, COUNTS[0].load(Relaxed), COUNTS[1].load(Relaxed), *CONTENTION.lock(),
         WAKES.load(Relaxed), TICKS[0].load(Relaxed), TICKS[1].load(Relaxed)
     );
+    crate::fs::init();
+    crate::console::init();
     if ostd::boot::boot_info().kernel_cmdline.split_ascii_whitespace().any(|argument| argument == "lab14.shell=1") {
         crate::progs::init();
-        crate::fs::init();
         let shell = crate::process::Process::new(crate::progs::lookup_progs("init_proc").expect("init"));
         shell.run();
         shell.join();

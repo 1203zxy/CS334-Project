@@ -36,18 +36,18 @@ pub(crate) enum Error {
 type Result<T> = core::result::Result<T, Error>;
 
 #[derive(Clone, Copy)]
-pub(super) struct Buffer {
-    pub(super) offset: usize,
-    pub(super) len: usize,
-    pub(super) writable: bool,
+pub(crate) struct Buffer {
+    pub(crate) offset: usize,
+    pub(crate) len: usize,
+    pub(crate) writable: bool,
 }
 
 impl Buffer {
-    pub(super) const fn input(offset: usize, len: usize) -> Self {
+    pub(crate) const fn input(offset: usize, len: usize) -> Self {
         Self { offset, len, writable: false }
     }
 
-    pub(super) const fn output(offset: usize, len: usize) -> Self {
+    pub(crate) const fn output(offset: usize, len: usize) -> Self {
         Self { offset, len, writable: true }
     }
 }
@@ -120,24 +120,67 @@ impl Queue {
     }
 }
 
-pub(super) struct Device {
-    pub(super) io: IoMem,
-    pub(super) irq: u32,
+pub(crate) struct Device {
+    pub(crate) io: IoMem,
+    pub(crate) irq: u32,
     queues: Vec<Queue>,
 }
 
-impl Device {
-    pub(super) fn find(kind: u32) -> Result<Self> {
+struct ScannedDevice {
+    irq: u32,
+    id: u32,
+    version: u32,
+    io: IoMem,
+}
+
+static SCANNED: spin::Once<ostd::sync::Mutex<Vec<ScannedDevice>>> = spin::Once::new();
+
+fn scanned_devices() -> &'static ostd::sync::Mutex<Vec<ScannedDevice>> {
+    SCANNED.call_once(|| {
+        let mut found = Vec::new();
         for irq in 1..=8 {
             let address = 0x1000_0000 + irq as usize * PAGE_SIZE;
-            let io = IoMem::acquire(address..address + PAGE_SIZE).map_err(|_| Error::Io)?;
-            let magic = io.read_once::<u32>(0).map_err(|_| Error::Io)?;
-            let id = io.read_once::<u32>(8).map_err(|_| Error::Io)?;
-            if magic == MAGIC && id == kind {
-                if io.read_once::<u32>(4).map_err(|_| Error::Io)? != 2 {
+            let Ok(io) = IoMem::acquire(address..address + PAGE_SIZE) else {
+                continue;
+            };
+            let Ok(magic) = io.read_once::<u32>(0) else {
+                continue;
+            };
+            if magic != MAGIC {
+                continue;
+            }
+            let Ok(id) = io.read_once::<u32>(8) else {
+                continue;
+            };
+            let Ok(version) = io.read_once::<u32>(4) else {
+                continue;
+            };
+            if id != 0 {
+                found.push(ScannedDevice {
+                    irq: irq as u32,
+                    id,
+                    version,
+                    io,
+                });
+            }
+        }
+        ostd::sync::Mutex::new(found)
+    })
+}
+
+impl Device {
+    pub(crate) fn find(kind: u32) -> Result<Self> {
+        let devices = scanned_devices().lock();
+        for device in devices.iter() {
+            if device.id == kind {
+                if device.version != 2 {
                     return Err(Error::Unsupported);
                 }
-                return Ok(Self { io, irq, queues: Vec::new() });
+                return Ok(Self {
+                    io: device.io.clone(),
+                    irq: device.irq,
+                    queues: Vec::new(),
+                });
             }
         }
         Err(Error::Absent)
@@ -156,7 +199,7 @@ impl Device {
         self.set(offset + 4, ((address as u64) >> 32) as u32)
     }
 
-    pub(super) fn start(&mut self, required: u32, count: u16) -> Result<()> {
+    pub(crate) fn start(&mut self, required: u32, count: u16) -> Result<()> {
         self.set(STATUS, 0)?;
         if self.reg(STATUS)? != 0 {
             return Err(Error::Protocol);
@@ -195,33 +238,37 @@ impl Device {
         self.set(STATUS, ACK_DRIVER | FEATURES_OK | DRIVER_OK)
     }
 
-    pub(super) fn put(&self, queue: usize, offset: usize, bytes: &[u8]) -> Result<()> {
+    pub(crate) fn put(&self, queue: usize, offset: usize, bytes: &[u8]) -> Result<()> {
         if offset.checked_add(bytes.len()).is_none_or(|end| end > PAGE_SIZE) {
             return Err(Error::Bounds);
         }
         self.queues[queue].dma.write_bytes(BUFFER + offset, bytes).map_err(|_| Error::Io)
     }
 
-    pub(super) fn get(&self, queue: usize, offset: usize, bytes: &mut [u8]) -> Result<()> {
+    pub(crate) fn get(&self, queue: usize, offset: usize, bytes: &mut [u8]) -> Result<()> {
         if offset.checked_add(bytes.len()).is_none_or(|end| end > PAGE_SIZE) {
             return Err(Error::Bounds);
         }
         self.queues[queue].dma.read_bytes(BUFFER + offset, bytes).map_err(|_| Error::Io)
     }
 
-    pub(super) fn submit(&mut self, queue: usize, buffers: &[Buffer]) -> Result<()> {
+    pub(crate) fn busy(&self, queue: usize) -> bool {
+        self.queues[queue].pending.is_some()
+    }
+
+    pub(crate) fn submit(&mut self, queue: usize, buffers: &[Buffer]) -> Result<()> {
         self.queues[queue].submit(buffers)?;
         self.set(0x50, queue as u32)
     }
 
-    pub(super) fn poll(&mut self, queue: usize) -> Result<Option<usize>> {
+    pub(crate) fn poll(&mut self, queue: usize) -> Result<Option<usize>> {
         if self.reg(STATUS)? & 64 != 0 {
             return Err(Error::Protocol); // DEVICE_NEEDS_RESET
         }
         self.queues[queue].poll()
     }
 
-    pub(super) fn wait(&mut self, queue: usize) -> Result<usize> {
+    pub(crate) fn wait(&mut self, queue: usize) -> Result<usize> {
         let deadline = Jiffies::elapsed().as_u64() + REQUEST_TIMEOUT_TICKS;
         loop {
             if let Some(len) = self.poll(queue)? {

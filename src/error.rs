@@ -57,6 +57,24 @@ pub enum Errno {
     EUNATCH = 49,      // Protocol driver not attached
     ENOCSI = 50,       // No CSI structure available
     EL2HLT = 51,       // Level 2 halted
+    EOPNOTSUPP = 95,   // Operation not supported
+    EAFNOSUPPORT = 97,
+    EADDRINUSE = 98,
+    EADDRNOTAVAIL = 99,
+    ENETDOWN = 100,
+    ENETUNREACH = 101,
+    ECONNABORTED = 103,
+    ECONNRESET = 104,
+    ENOBUFS = 105,
+    EISCONN = 106,
+    ENOTCONN = 107,
+    ETIMEDOUT = 110,
+    ECONNREFUSED = 111,
+    EINPROGRESS = 115,
+    EDESTADDRREQ = 89,
+    EMSGSIZE = 90,
+    EPROTONOSUPPORT = 93,
+    ESOCKTNOSUPPORT = 94,
 }
 
 #[derive(Debug)]

@@ -16,10 +16,14 @@ pub struct UserHeap {
 
 impl UserHeap {
     pub fn new() -> Self {
+        Self::new_with_base(0x1000_0000, 64 * 1024 * 1024)
+    }
+
+    pub fn new_with_base(base: Vaddr, limit: usize) -> Self {
         Self {
-            base: 0x1000_0000,
-            limit: 1024 * PAGE_SIZE,
-            current_end: AtomicUsize::new(0x1000_0000),
+            base,
+            limit,
+            current_end: AtomicUsize::new(base),
         }
     }
 
@@ -31,8 +35,19 @@ impl UserHeap {
         self.current_end.store(self.base, Ordering::Release);
     }
 
+    pub fn reset_to(&self, base: Vaddr, limit: usize) {
+        // `base` is immutable in this representation; callers replace the
+        // whole heap through `Process::exec` when the program changes.
+        let _ = (base, limit);
+        self.current_end.store(self.base, Ordering::Release);
+    }
+
     pub fn base(&self) -> Vaddr {
         self.base
+    }
+
+    pub fn limit(&self) -> usize {
+        self.limit
     }
 
     pub fn brk(&self, new_end: Option<Vaddr>) -> Option<Vaddr> {
@@ -40,9 +55,12 @@ impl UserHeap {
             Some(new_end) => {
                 let process = current_process();
                 let current_end = self.current_end.load(Ordering::Acquire);
-                if new_end > self.base + self.limit || new_end < self.base { return None; }
+                if new_end > self.base + self.limit || new_end < self.base {
+                    return None;
+                }
                 if new_end <= current_end {
-                    return Some(current_end);
+                    self.current_end.store(new_end, Ordering::Release);
+                    return Some(new_end);
                 }
                 let old_vaddr = current_end.align_up(PAGE_SIZE);
                 let new_vaddr = new_end.align_up(PAGE_SIZE);

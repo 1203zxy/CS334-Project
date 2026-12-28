@@ -3,7 +3,7 @@ pub mod sector_ptr;
 use alloc::{string::String, sync::Arc};
 
 use crate::error::Result;
-use crate::fs::{FileLike, Inode, InodeType};
+use crate::fs::{FileLike, Inode, InodeType, POLLIN, POLLOUT};
 
 pub struct FileInode {
     inode: Arc<dyn Inode>,
@@ -14,9 +14,25 @@ impl FileInode {
     pub fn new(inode: Arc<dyn Inode>) -> Self {
         Self { inode, position: ostd::sync::Mutex::new(0) }
     }
+
+    pub fn position(&self) -> usize {
+        *self.position.lock()
+    }
+
+    pub fn set_position(&self, position: usize) {
+        *self.position.lock() = position;
+    }
+
+    pub fn inode(&self) -> &Arc<dyn Inode> {
+        &self.inode
+    }
 }
 
 impl FileLike for FileInode {
+    fn poll_ready(&self, events: i16) -> i16 {
+        events & (POLLIN | POLLOUT)
+    }
+
     fn read(&self, writer: ostd::mm::VmWriter) -> crate::error::Result<usize> {
         let mut position = self.position.lock();
         let length = self.inode.read_at(*position, writer)?;
@@ -33,6 +49,10 @@ impl FileLike for FileInode {
 
     fn as_inode(&self) -> Option<Arc<dyn Inode>> {
         Some(self.inode.clone())
+    }
+
+    fn as_file_inode(&self) -> Option<&FileInode> {
+        Some(self)
     }
 }
 
