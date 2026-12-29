@@ -11,6 +11,7 @@ pub mod eventfd;
 pub mod epoll;
 pub mod file_table;
 pub mod pipe;
+pub mod local;
 pub mod ramfs;
 mod regression;
 pub mod util;

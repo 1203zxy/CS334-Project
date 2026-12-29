@@ -9,6 +9,8 @@ use crate::{
     fs::{FileLike, POLLERR, POLLHUP, POLLIN, POLLOUT},
 };
 
+const NONBLOCK: u32 = 0x800;
+
 pub struct PipeReader(Arc<Pipe>);
 pub struct PipeWriter(Arc<Pipe>);
 
@@ -20,6 +22,7 @@ pub struct Pipe {
 
 struct State {
     bytes: VecDeque<u8>,
+    nonblock: [bool; 2],
     writer_open: bool,
     reader_open: bool,
     edges: [u64; 2],
@@ -30,6 +33,7 @@ impl Pipe {
         let pipe = Arc::new(Self {
             queue: Mutex::new(State {
                 bytes: VecDeque::new(),
+                nonblock: [false; 2],
                 writer_open: true,
                 reader_open: true,
                 edges: [0; 2],
@@ -37,7 +41,10 @@ impl Pipe {
             readable: WaitQueue::new(),
             writable: WaitQueue::new(),
         });
-        (Arc::new(PipeReader(pipe.clone())), Arc::new(PipeWriter(pipe)))
+        (
+            Arc::new(PipeReader(pipe.clone())),
+            Arc::new(PipeWriter(pipe)),
+        )
     }
 }
 
@@ -88,6 +95,16 @@ impl FileLike for PipeWriter {
                 return Err(Error::new(Errno::EPIPE));
             }
             let available = 65536 - state.bytes.len();
+            if state.nonblock[1]
+                && (available == 0
+                    || (source.remain() <= 4096 && available < source.remain() && total == 0))
+            {
+                return if total == 0 {
+                    Err(Error::new(Errno::EAGAIN))
+                } else {
+                    Ok(total)
+                };
+            }
             if available == 0 {
                 drop(state);
                 self.0.writable.wait_until(|| {
@@ -101,9 +118,11 @@ impl FileLike for PipeWriter {
                 state.edges[0] = state.edges[0].wrapping_add(1);
             }
             for _ in 0..count {
-                state
-                    .bytes
-                    .push_back(source.read_val::<u8>().map_err(|_| Error::new(Errno::EFAULT))?);
+                state.bytes.push_back(
+                    source
+                        .read_val::<u8>()
+                        .map_err(|_| Error::new(Errno::EFAULT))?,
+                );
             }
             total += count;
             drop(state);
@@ -113,7 +132,17 @@ impl FileLike for PipeWriter {
         Ok(total)
     }
 
-    fn access_flags(&self) -> u32 { 1 }
+    fn access_flags(&self) -> u32 {
+        1 | if self.0.queue.lock().nonblock[1] {
+            NONBLOCK
+        } else {
+            0
+        }
+    }
+    fn set_status_flags(&self, flags: u32) -> Result<()> {
+        self.0.queue.lock().nonblock[1] = flags & NONBLOCK != 0;
+        Ok(())
+    }
 }
 
 impl FileLike for PipeReader {
@@ -142,6 +171,9 @@ impl FileLike for PipeReader {
             .wait_until(|| {
                 let mut state = self.0.queue.lock();
                 if state.bytes.is_empty() && state.writer_open {
+                    if state.nonblock[0] {
+                        return Some(Err(Error::new(Errno::EAGAIN)));
+                    }
                     return None;
                 }
                 // Blocking may have run another process on this hart. Restore
@@ -172,5 +204,15 @@ impl FileLike for PipeReader {
         Err(Error::new(Errno::EBADF))
     }
 
-    fn access_flags(&self) -> u32 { 0 }
+    fn access_flags(&self) -> u32 {
+        if self.0.queue.lock().nonblock[0] {
+            NONBLOCK
+        } else {
+            0
+        }
+    }
+    fn set_status_flags(&self, flags: u32) -> Result<()> {
+        self.0.queue.lock().nonblock[0] = flags & NONBLOCK != 0;
+        Ok(())
+    }
 }

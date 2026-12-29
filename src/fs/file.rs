@@ -29,6 +29,8 @@ pub trait FileLike: Sync + Send {
         (self.poll_ready(mask), [0; 2])
     }
 
+    fn as_local(&self) -> Option<&super::local::LocalSocket> { None }
+
     fn as_socket(&self) -> Option<&crate::net::Socket> { None }
 
     fn as_epoll(&self) -> Option<&super::epoll::Epoll> { None }

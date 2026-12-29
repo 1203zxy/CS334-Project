@@ -28,6 +28,7 @@ pub struct RamInode {
 }
 type Children = BTreeMap<String, Arc<RamInode>>;
 enum Inner {
+    Null,
     File(Mutex<Vec<u8>>),
     Directory(Mutex<Children>),
 }
@@ -91,6 +92,9 @@ impl RamInode {
         }
     }
     fn write(&self, offset: Option<usize>, mut reader: VmReader) -> Result<(usize, usize)> {
+        if matches!(self.inner, Inner::Null) {
+            return Ok((reader.remain(), 0));
+        }
         let mut data = self.data()?.lock();
         let old = data.len();
         let start = offset.unwrap_or(old);
@@ -119,7 +123,7 @@ impl RamInode {
         }
         match (&self.inner, directory) {
             (Inner::Directory(_), false) => Err(Error::new(Errno::EISDIR)),
-            (Inner::File(_), true) => Err(Error::new(Errno::ENOTDIR)),
+            (Inner::File(_) | Inner::Null, true) => Err(Error::new(Errno::ENOTDIR)),
             (Inner::Directory(d), true) if !d.lock().is_empty() => {
                 Err(Error::new(Errno::ENOTEMPTY))
             }
@@ -130,6 +134,9 @@ impl RamInode {
 
 impl Inode for RamInode {
     fn read_at(&self, offset: usize, mut writer: VmWriter) -> Result<usize> {
+        if matches!(self.inner, Inner::Null) {
+            return Ok(0);
+        }
         let data = self.data()?.lock();
         if offset >= data.len() || writer.avail() == 0 {
             return Ok(0);
@@ -152,12 +159,15 @@ impl Inode for RamInode {
         self.write(None, reader)
     }
     fn truncate(&self, len: usize) -> Result<()> {
+        if matches!(self.inner, Inner::Null) {
+            return Ok(());
+        }
         resize(&mut self.data()?.lock(), len)
     }
     fn metadata(&self) -> Result<InodeMeta> {
         let size = match &self.inner {
             Inner::File(f) => f.lock().len(),
-            Inner::Directory(_) => 0,
+            Inner::Directory(_) | Inner::Null => 0,
         };
         Ok(InodeMeta {
             size,
@@ -313,7 +323,7 @@ impl Inode for RamInode {
     fn typ(&self) -> InodeType {
         match &self.inner {
             Inner::Directory(_) => InodeType::Directory,
-            Inner::File(_) => InodeType::File,
+            Inner::File(_) | Inner::Null => InodeType::File,
         }
     }
 }
@@ -321,6 +331,24 @@ pub struct RamFS {
     root: Arc<RamInode>,
 }
 impl RamFS {
+    pub fn install_null(&self) -> Result<()> {
+        let dev = self.root.create("dev", InodeType::Directory)?;
+        let parent = (&*dev as &dyn core::any::Any)
+            .downcast_ref::<RamInode>()
+            .ok_or(Error::new(Errno::EINVAL))?;
+        let null = RamInode::new(
+            parent.namespace.clone(),
+            Some(parent.this.clone()),
+            Inner::Null,
+            Permissions {
+                owner: Credentials::default(),
+                mode: 0o666,
+            },
+        );
+        parent.dir()?.lock().insert("null".to_string(), null);
+        Ok(())
+    }
+
     // Called once, before exposing the namespace to any user task.
     pub fn mount(&self, name: &str, root: Arc<dyn Inode>) -> Result<()> {
         let dir = self.root.create(name, InodeType::Directory)?;

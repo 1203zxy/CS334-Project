@@ -1,4 +1,4 @@
-//! Linux RV64 IPv4 stream sockets. sockaddr_in uses native family and network port.
+//! Linux RV64 IPv4 stream sockets and connected Unix socket pairs. sockaddr_in uses native family and network port.
 use super::{
     SyscallReturn,
     vfs::{copy_from_user, copy_to_user},
@@ -12,6 +12,8 @@ use crate::{
 use alloc::sync::Arc;
 use core::net::{Ipv4Addr, SocketAddrV4 as Addr};
 
+const AF_UNIX: usize = 1;
+const SEQPACKET: usize = 5;
 const AF_INET: usize = 2;
 const STREAM: usize = 1;
 const NONBLOCK: usize = 0x800;
@@ -69,6 +71,22 @@ fn install(proc: &Process, socket: Socket, flags: usize) -> Result<SyscallReturn
 
 pub fn dispatch(n: usize, args: [usize; 6], proc: &Arc<Process>) -> Result<SyscallReturn> {
     let [fd, b, c, d, e, f] = args;
+    if n == 199 {
+        if fd != AF_UNIX {
+            return Err(Error::new(Errno::EAFNOSUPPORT));
+        }
+        let kind = b & !(NONBLOCK | CLOEXEC);
+        if !matches!(kind, STREAM | SEQPACKET) || c != 0 {
+            return Err(Error::new(Errno::EPROTONOSUPPORT));
+        }
+        let [left, right] =
+            crate::fs::local::LocalSocket::pair(kind == SEQPACKET, b as u32).map(|s| {
+                let mut entry = FileEntry::new(s);
+                entry.cloexec = b & CLOEXEC != 0;
+                entry
+            });
+        return super::pipe::install_pair(d, left, right, proc);
+    }
     if n == 198 {
         if fd != AF_INET {
             return Err(Error::new(Errno::EAFNOSUPPORT));
@@ -87,6 +105,22 @@ pub fn dispatch(n: usize, args: [usize; 6], proc: &Arc<Process>) -> Result<Sysca
         .ok_or(Error::new(Errno::EBADF))?
         .file()
         .clone();
+    if let Some(local) = file.as_local() {
+        let space = proc.memory_space();
+        let vm = space.vm_space();
+        let fault = |_| Error::new(Errno::EFAULT);
+        let nowait = d & DONTWAIT != 0;
+        let count = match n {
+            206 if e == 0 && d & !(DONTWAIT | NOSIGNAL) == 0 => {
+                local.send(vm.reader(b, c).map_err(fault)?, nowait)?
+            }
+            207 if d & !(DONTWAIT | PEEK) == 0 => {
+                local.receive(vm.writer(b, c).map_err(fault)?, nowait, d & PEEK != 0)?
+            }
+            _ => return Err(Error::new(Errno::EOPNOTSUPP)),
+        };
+        return Ok(SyscallReturn(count as isize));
+    }
     let s = file.as_socket().ok_or(Error::new(Errno::ENOTSOCK))?;
     match n {
         200 => s.bind(read_addr(proc, b, c)?)?,

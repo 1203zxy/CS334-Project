@@ -98,12 +98,15 @@ pub fn handle_syscall(user_context: &mut UserContext, current_process: &Arc<Proc
         123 => misc::sys_sched_getaffinity(args[0] as i32, args[1], args[2], current_process),
         129..=132 => misc::sys_noop(),
         133 => Err(Error::new(Errno::EINTR)),
-        134 if args[0] == 15 => current_process.service.sigaction(current_process, args),
+        134 if matches!(args[0], 15 | 17) => current_process.service.sigaction(current_process, args),
         134..=136 | 138 => misc::sys_noop(),
         137 => Err(Error::new(Errno::EAGAIN)),
         143..=147 | 149 | 151 | 152 => misc::sys_noop(),
         153 => misc::sys_times(args[0], current_process),
-        154..=157 => misc::sys_noop(),
+        154 | 155 => current_process
+            .process_group(args[0] as i32, (user_context.a7() == 154).then_some(args[1] as i32))
+            .map(|value| SyscallReturn(value as isize)),
+        156 | 157 => misc::sys_noop(),
         160 => sys_uname(args[0] as _, current_process),
         163 => misc::sys_getrlimit(args[0] as i32, args[1], current_process),
         164 => misc::sys_noop(),
@@ -149,7 +152,7 @@ pub fn handle_syscall(user_context: &mut UserContext, current_process: &Arc<Proc
         94 => sys_exit(args[0] as u32, current_process),
         113 => sys_clock_gettime(args[0] as _, args[1] as _, current_process),
         56 => open::sys_openat(args[0] as _, args[1] as _, args[2] as _, args[3] as _, current_process),
-        n @ (198 | 200..=212 | 242) => socket::dispatch(n, args, current_process),
+        n @ (198..=212 | 242) => socket::dispatch(n, args, current_process),
         _ => Err(Error::new(Errno::ENOSYS)),
     };
 

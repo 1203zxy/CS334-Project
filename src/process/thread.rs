@@ -24,6 +24,14 @@ pub fn current_thread() -> Arc<Thread> {
 }
 
 impl Thread {
+    // A blocked syscall may resume after another process ran on this CPU.
+    // Restore its user mappings before any pending VmReader/VmWriter is used.
+    pub(crate) fn restore_vm(&self) {
+        if let Some(process) = self.process.upgrade() {
+            process.memory_space().vm_space().activate();
+        }
+    }
+
     pub(super) fn leader(process: &Arc<Process>, fpu: FpuContext) -> Arc<Self> {
         Arc::new(Self {
             process: Arc::downgrade(process),

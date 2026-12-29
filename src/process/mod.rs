@@ -83,6 +83,7 @@ pub struct Process {
     // ======================== Basic info of process ===========================
     /// The id of this process.
     pid: Pid,
+    pgid: AtomicUsize,
     pub fs: crate::fs::access::FsContext,
     /// Process state
     status: ProcessStatus,
@@ -94,7 +95,7 @@ pub struct Process {
     file_table: Mutex<FileTable>,
 
     // ======================== Memory management ===============================
-    memory_space: Mutex<Arc<MemorySpace>>,
+    memory_space: ostd::sync::SpinLock<Arc<MemorySpace>>,
     // Heap
     heap: UserHeap,
 
@@ -131,14 +132,16 @@ impl Process {
         )?;
         let heap = UserHeap::new_with_base(heap_base(binary), 64 * 1024 * 1024);
 
+        let pid = alloc_pid();
         let process = Arc::new(Process {
             fs,
-            pid: alloc_pid(),
+            pid,
+            pgid: AtomicUsize::new(pid),
             status: ProcessStatus::new(),
             task: Once::new(),
             group: thread::Group::new(),
             service: service::Service::new(),
-            memory_space: Mutex::new(Arc::new(memory_space)),
+            memory_space: ostd::sync::SpinLock::new(Arc::new(memory_space)),
             heap,
             parent_process: Mutex::new(Weak::new()),
             children: Mutex::new(BTreeMap::new()),
@@ -167,10 +170,11 @@ impl Process {
         let child_process = Arc::new(Process {
             service: self.service.fork(),
             pid: alloc_pid(),
+            pgid: AtomicUsize::new(self.pgid.load(Ordering::Acquire)),
             status: ProcessStatus::new(),
             task: Once::new(),
             group: thread::Group::new(),
-            memory_space: Mutex::new(Arc::new(memory_space)),
+            memory_space: ostd::sync::SpinLock::new(Arc::new(memory_space)),
             heap: self.heap.clone(),
             parent_process: Mutex::new(Arc::downgrade(self)),
             children: Mutex::new(BTreeMap::new()),
@@ -276,6 +280,11 @@ impl Process {
         self.reparent_children_to_init();
         // Wakeup the parent process if it is waiting.
         if let Some(parent) = self.parent_process() {
+            parent.service.child_exit(service::ChildExit {
+                pid: self.pid,
+                uid: self.fs.cred.uid,
+                status: exit_code,
+            });
             parent.wait_children_queue.wake_all();
         }
     }
@@ -294,6 +303,29 @@ impl Process {
 
     pub fn pid(&self) -> Pid {
         self.pid
+    }
+
+    // All course processes share one session. A new process group is
+    // named after its leader, and fork inherits the caller's group.
+    pub fn process_group(&self, pid: i32, set: Option<i32>) -> Result<usize> {
+        let pid = if pid == 0 { self.pid } else { pid as usize };
+        let table = PROCESS_TABLE.lock();
+        let target = table.get(&pid).ok_or(Error::new(Errno::ESRCH))?;
+        let Some(group) = set else {
+            return Ok(target.pgid.load(Ordering::Acquire));
+        };
+        if group < 0 {
+            return Err(Error::new(Errno::EINVAL));
+        }
+        if pid != self.pid && target.parent_process().is_none_or(|p| p.pid != self.pid) {
+            return Err(Error::new(Errno::ESRCH));
+        }
+        let group = if group == 0 { pid } else { group as usize };
+        if group != pid && !table.values().any(|p| p.pgid.load(Ordering::Acquire) == group) {
+            return Err(Error::new(Errno::EPERM));
+        }
+        target.pgid.store(group, Ordering::Release);
+        Ok(0)
     }
 
     pub fn join(&self) -> u32 {
@@ -410,16 +442,24 @@ fn create_user_task(data: Arc<Thread>, user_context: Box<UserContext>) -> Result
                     if saved.is_some() && !Arc::ptr_eq(&memory, &process.memory_space()) {
                         saved = None;
                     }
-                    let handler = thread.term_handler.load(Ordering::Relaxed);
-                    if handler != 0 {
-                        thread.term_handler.store(0, Ordering::Relaxed);
-                        saved = Some((ctx.clone(), thread.fpu.lock().clone()));
-                        if process.service.deliver(&process, ctx, thread.tid, handler).is_err() {
-                            process.exit_group(11);
-                        }
-                    }
                 }
                 ReturnReason::KernelEvent => Task::yield_now(),
+            }
+            if saved.is_none() && thread.running() && !process.exiting() {
+                let term = thread.term_handler.load(Ordering::Relaxed);
+                let pending = if term != 0 {
+                    thread.term_handler.store(0, Ordering::Relaxed);
+                    Some((term, None))
+                } else {
+                    process.service.take_child().map(|(handler, child)| (handler, Some(child)))
+                };
+                if let Some((handler, child)) = pending {
+                    let ctx = user_mode.context_mut();
+                    saved = Some((ctx.clone(), thread.fpu.lock().clone()));
+                    if process.service.deliver(&process, ctx, thread.tid, handler, child).is_err() {
+                        process.exit_group(11);
+                    }
+                }
             }
         }
         process.finish_thread(&thread);

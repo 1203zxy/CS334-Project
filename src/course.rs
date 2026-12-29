@@ -217,9 +217,18 @@ fn run_process(
         FsContext::new(cred, dir),
     )
     .ok()?;
-    if let Some(data) = request.file(b"stdin") {
+    // Batch launches have no terminal input. Keep the serial control channel
+    // separate from stdin and preserve the interactive VirtIO console.
+    let stdin = if let Some(data) = request.file(b"stdin") {
         let node = install_file("/.stdin", data, 0o400).ok()?;
         root.unlink(".stdin", false).ok()?;
+        Some(node)
+    } else if !crate::console::has_virtio() {
+        Some(root.lookup("dev").ok()?.lookup("null").ok()?)
+    } else {
+        None
+    };
+    if let Some(node) = stdin {
         let input = fs::util::FileInode::open(node, true, false, false);
         let mut table = process.file_table();
         table.close(0)?;
@@ -335,6 +344,7 @@ fn prepare_fs(
     // Course applications and Ext4 share the platform wall clock.
     crate::drivers::rtc::init()?;
     let ram = fs::ramfs::RamFS::new();
+    ram.install_null()?;
     let mut mount = None;
     match crate::drivers::blk::BlockDevice::open() {
         Ok(device) => {

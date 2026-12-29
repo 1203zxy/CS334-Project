@@ -17,6 +17,13 @@ pub(crate) fn current_cpu() -> CpuId {
 }
 
 pub(crate) fn init() {
+    ostd::task::inject_post_schedule_handler(|| {
+        if let Some(task) = Task::current() {
+            if let Some(thread) = task.data().downcast_ref::<Arc<crate::process::Thread>>() {
+                thread.restore_vm();
+            }
+        }
+    });
     let queues = (0..num_cpus()).map(|_| SpinLock::new(Queue::default())).collect();
     inject_scheduler(Box::leak(Box::new(PinnedFifo { queues })));
 }

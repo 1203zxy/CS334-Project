@@ -1,0 +1,155 @@
+//! Connected AF_UNIX endpoints. The last descriptor closes its side of the pair.
+use super::{FileLike, POLLHUP, POLLIN, POLLOUT, events};
+use crate::{
+    error::{Errno, Error, Result},
+    process::current_process,
+};
+use alloc::{collections::VecDeque, sync::Arc, vec, vec::Vec};
+use core::{
+    sync::atomic::{AtomicU32, Ordering},
+    time::Duration,
+};
+use ostd::{
+    mm::{FallibleVmRead, FallibleVmWrite, VmReader, VmWriter},
+    sync::Mutex,
+};
+
+const NONBLOCK: u32 = 0x800;
+const LIMIT: usize = 65536;
+#[derive(Default)]
+struct Queue {
+    data: VecDeque<Vec<u8>>,
+    used: usize,
+    closed: bool,
+    edges: [u64; 2],
+}
+pub struct LocalSocket {
+    queues: Arc<Mutex<[Queue; 2]>>,
+    side: usize,
+    packet: bool,
+    flags: AtomicU32,
+}
+impl LocalSocket {
+    pub fn pair(packet: bool, flags: u32) -> [Arc<Self>; 2] {
+        let queues = Arc::new(Mutex::new(Default::default()));
+        [0, 1].map(|side| {
+            Arc::new(Self {
+                queues: queues.clone(),
+                side,
+                packet,
+                flags: AtomicU32::new(flags & NONBLOCK),
+            })
+        })
+    }
+    fn wait(
+        &self,
+        nowait: bool,
+        mut op: impl FnMut(&mut Queue, &mut Queue) -> Result<Option<usize>>,
+    ) -> Result<usize> {
+        let timeout = (nowait || self.access_flags() & NONBLOCK != 0).then_some(Duration::ZERO);
+        let result = events::wait(&current_process(), timeout, || {
+            let mut queues = self.queues.lock();
+            let [a, b] = &mut *queues;
+            if self.side == 0 { op(a, b) } else { op(b, a) }
+        })?
+        .ok_or(Error::new(Errno::EAGAIN))?;
+        events::notify();
+        Ok(result)
+    }
+    pub fn send(&self, mut src: VmReader, nowait: bool) -> Result<usize> {
+        let size = src.remain();
+        if self.packet && size > LIMIT {
+            return Err(Error::new(Errno::EMSGSIZE));
+        }
+        if size == 0 && !self.packet {
+            return Ok(0);
+        }
+        self.wait(nowait, |_, peer| {
+            if peer.closed {
+                return Err(Error::new(Errno::EPIPE));
+            }
+            let n = size.min(LIMIT - peer.used);
+            if peer.used == LIMIT || (self.packet && n < size) {
+                return Ok(None);
+            }
+            let mut buf = vec![0; n];
+            src.read_fallible(&mut VmWriter::from(buf.as_mut_slice()))
+                .map_err(|_| Error::new(Errno::EFAULT))?;
+            if peer.data.is_empty() {
+                peer.edges[0] = peer.edges[0].wrapping_add(1);
+            }
+            peer.used += n.max(1);
+            peer.data.push_back(buf);
+            Ok(Some(n))
+        })
+    }
+    pub fn receive(&self, mut dst: VmWriter, nowait: bool, peek: bool) -> Result<usize> {
+        if dst.avail() == 0 {
+            return Ok(0);
+        }
+        self.wait(nowait, |local, peer| {
+            let Some(buf) = local.data.front_mut() else {
+                return Ok(peer.closed.then_some(0));
+            };
+            let n = dst.avail().min(buf.len());
+            dst.write_fallible(&mut VmReader::from(&buf[..n]))
+                .map_err(|_| Error::new(Errno::EFAULT))?;
+            if !peek {
+                if local.used == LIMIT {
+                    peer.edges[1] = peer.edges[1].wrapping_add(1);
+                }
+                if self.packet || n == buf.len() {
+                    local.used -= buf.len().max(1);
+                    local.data.pop_front();
+                } else {
+                    buf.drain(..n);
+                    local.used -= n;
+                }
+            }
+            Ok(Some(n))
+        })
+    }
+}
+impl Drop for LocalSocket {
+    fn drop(&mut self) {
+        self.queues.lock()[self.side].closed = true;
+        events::notify();
+    }
+}
+impl FileLike for LocalSocket {
+    fn as_local(&self) -> Option<&LocalSocket> {
+        Some(self)
+    }
+    fn access_flags(&self) -> u32 {
+        2 | self.flags.load(Ordering::Relaxed)
+    }
+    fn set_status_flags(&self, flags: u32) -> Result<()> {
+        self.flags.store(flags & NONBLOCK, Ordering::Relaxed);
+        Ok(())
+    }
+    fn read(&self, dst: VmWriter) -> Result<usize> {
+        self.receive(dst, false, false)
+    }
+    fn write(&self, src: VmReader) -> Result<usize> {
+        self.send(src, false)
+    }
+    fn poll_ready(&self, mask: i16) -> i16 {
+        self.poll_snapshot(mask).0
+    }
+    fn poll_snapshot(&self, mask: i16) -> (i16, [u64; 2]) {
+        let pair = self.queues.lock();
+        let local = &pair[self.side];
+        let peer = &pair[1 - self.side];
+        let mut ready = 0;
+        if !local.data.is_empty() || peer.closed {
+            ready |= POLLIN;
+        }
+        if peer.used < LIMIT {
+            ready |= POLLOUT;
+        }
+        (
+            (ready & mask) | if peer.closed { POLLHUP } else { 0 },
+            local.edges,
+        )
+    }
+}
