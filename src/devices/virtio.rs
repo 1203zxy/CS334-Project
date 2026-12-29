@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Minimal modern VirtIO-MMIO split queue for QEMU virt. One in-flight chain
-//! per queue. Device DMA is confined to allocated, owned buffers.
+//! Modern VirtIO-MMIO split queues for QEMU virt. Device DMA is confined
+//! to allocated, owned buffers.
+pub(super) mod packets;
 
 use alloc::vec::Vec;
 use core::sync::atomic::{Ordering, fence};

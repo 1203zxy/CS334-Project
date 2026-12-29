@@ -73,6 +73,10 @@ impl Link {
     fn listener(&mut self, port: u16) -> Result<SocketHandle> {
         let mut socket = new_tcp();
         // Ports have been reserved and are nonzero before creating listener slots.
+        // Allow an application response to carry the ACK on external links.
+        if !self.ip.is_loopback() {
+            socket.set_ack_delay(Some(smoltcp::time::Duration::from_millis(5)));
+        }
         socket
             .listen(Addr::new(self.ip, port))
             .map_err(|_| Error::new(Errno::EINVAL))?;
@@ -153,6 +157,9 @@ impl Network {
         self.links[h.0].sockets.get_mut(h.1)
     }
     fn loopback(&mut self) -> bool {
+        if self.links[0].sockets.iter().next().is_none() {
+            return false;
+        }
         let mut changed = false;
         // Egress of one pass is ingress of the next. Bound work per turn.
         for _ in 0..8 {
@@ -210,6 +217,7 @@ pub fn service() {
     if let Some(dev) = ethernet {
         dev.budget = 32;
         changed |= links[1].poll(dev);
+        dev.flush();
     }
     drop(net);
     if changed {
@@ -227,6 +235,7 @@ pub fn finish(stopped: bool) {
             loop {
                 dev.budget = 32;
                 link.poll(&mut dev);
+                dev.flush();
                 if dev.failed
                     || now() >= deadline
                     || !link.closing.iter().any(|(h, _)| {
@@ -240,7 +249,17 @@ pub fn finish(stopped: bool) {
                 }
                 ostd::task::Task::yield_now();
             }
-            ostd::early_println!("TRIAL ipv4 virtio-net rx={} tx={} stop={}", dev.rx, dev.tx, stopped as u8);
+            dev.drain();
+            if dev.failed {
+                ostd::early_println!("TRIAL virtio-net queue failure");
+                return;
+            }
+            ostd::early_println!(
+                "TRIAL ipv4 virtio-net rx={} tx={} stop={}",
+                dev.rx,
+                dev.tx,
+                stopped as u8
+            );
         }
     }
 }

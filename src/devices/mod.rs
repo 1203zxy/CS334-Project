@@ -10,7 +10,7 @@ use ostd::{
     task::Task,
     timer::Jiffies,
 };
-use virtio::{Buffer, Device};
+use virtio::{Buffer, Device, packets::{PacketQueue, SLOTS, STRIDE}};
 pub(crate) use virtio::Error;
 
 type Result<T> = core::result::Result<T, Error>;
@@ -171,24 +171,15 @@ pub(crate) const MAC: [u8; 6] = [2, 0, 0, 0, 5, 2];
 const PEER: [u8; 6] = [2, 0, 0, 0, 5, 1];
 const ETHERTYPE: [u8; 2] = [0x88, 0xb5];
 
-fn transmit(device: &mut Device, frame: &[u8]) -> Result<()> {
-    if !(FRAME_MIN..=FRAME_MAX).contains(&frame.len()) {
-        return Err(Error::Bounds);
-    }
-    device.put(1, 0, &[0; NET_HEADER])?;
-    device.put(1, NET_HEADER, frame)?;
-    device.submit(1, &[Buffer::input(0, NET_HEADER + frame.len())])?;
-    if device.wait(1)? != 0 {
-        return Err(Error::Protocol);
-    }
-    Ok(())
-}
+const _: () = assert!(NET_HEADER + FRAME_MAX <= STRIDE);
 
 /// One teaching NIC. The device resets before its mapped IRQ is dropped.
 pub(crate) struct Net {
     device: Device,
     _mapped: MappedIrqLine,
     last_irq: u32,
+    rx: PacketQueue,
+    tx: PacketQueue,
 }
 
 impl Net {
@@ -209,13 +200,42 @@ impl Net {
             .map_fdt_pin_to(InterruptSourceInFdt { interrupt_parent: parent, arguments: [device.irq] }, line)
             .map_err(|_| Error::Io)?;
         let last_irq = NET_IRQS.load(Ordering::Acquire);
-        device.submit(0, &[Buffer::output(0, NET_HEADER + FRAME_MAX)])?;
-        Ok(Self { device, _mapped: mapped, last_irq })
+        let mut rx = PacketQueue::new(0, true);
+        for slot in 0..SLOTS {
+            rx.post(&device, slot, NET_HEADER + FRAME_MAX)?;
+            // These TX slots are never writable by the device. No offloads.
+            device.put(1, slot * STRIDE, &[0; NET_HEADER])?;
+        }
+        rx.flush(&device)?;
+        Ok(Self {
+            device,
+            _mapped: mapped,
+            last_irq,
+            rx,
+            tx: PacketQueue::new(1, false),
+        })
     }
 
-    /// Send one Ethernet frame of 14–1514 bytes, excluding Ethernet FCS.
+    pub(crate) fn flush(&mut self) -> Result<()> {
+        self.rx.flush(&self.device)?;
+        self.tx.flush(&self.device)
+    }
+
+    pub(crate) fn drain(&mut self) -> Result<()> {
+        self.tx.wait_tx(&self.device, true)
+    }
+
+    /// Queue a frame without waiting for its individual completion.
     pub(crate) fn send(&mut self, frame: &[u8]) -> Result<()> {
-        transmit(&mut self.device, frame)
+        if !(FRAME_MIN..=FRAME_MAX).contains(&frame.len()) {
+            return Err(Error::Bounds);
+        }
+        if self.tx.free_slot().is_none() {
+            self.tx.wait_tx(&self.device, false)?;
+        }
+        let slot = self.tx.free_slot().ok_or(Error::Protocol)?;
+        self.device.put(1, slot * STRIDE + NET_HEADER, frame)?;
+        self.tx.post(&self.device, slot, NET_HEADER + frame.len())
     }
 
     /// The caller supplies frame capacity. Pending input returns Ok(None).
@@ -227,14 +247,18 @@ impl Net {
         if seen == self.last_irq {
             return Ok(None);
         }
-        let Some(bytes) = self.device.poll(0)? else { return Ok(None) };
-        self.last_irq = seen;
+        // A single IRQ can cover multiple frames. Mark it consumed only
+        // after observing an empty used ring, not after the first frame.
+        let Some((slot, bytes)) = self.rx.pop(&self.device)? else {
+            self.last_irq = seen;
+            return Ok(None);
+        };
         let n = bytes.checked_sub(NET_HEADER).ok_or(Error::Protocol)?;
         if !(FRAME_MIN..=FRAME_MAX).contains(&n) {
             return Err(Error::Protocol);
         }
-        self.device.get(0, NET_HEADER, &mut buffer[..n])?;
-        self.device.submit(0, &[Buffer::output(0, NET_HEADER + FRAME_MAX)])?;
+        self.device.get(0, slot * STRIDE + NET_HEADER, &mut buffer[..n])?;
+        self.rx.post(&self.device, slot, NET_HEADER + FRAME_MAX)?;
         Ok(Some(n))
     }
 }
@@ -255,6 +279,7 @@ fn net(parent: u32) -> Result<()> {
             return Err(Error::Timeout);
         }
         let Some(n) = nic.receive(&mut received)? else { Task::yield_now(); continue };
+        nic.flush()?;
         if n == PROBE_LEN && received[..6] == MAC && received[6..12] == PEER
             && received[12..14] == ETHERTYPE
         {
@@ -264,6 +289,7 @@ fn net(parent: u32) -> Result<()> {
                 *byte ^= 0xa5;
             }
             nic.send(&received[..n])?;
+            nic.drain()?;
             ostd::early_println!("FINAL net rx={} tx={} irq_seen={} bounds=1",
                 n, n, NET_IRQS.load(Ordering::Acquire));
             return Ok(());

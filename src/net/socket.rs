@@ -3,7 +3,6 @@ use crate::{
     fs::{FileLike, POLLERR, POLLHUP, POLLIN, POLLOUT},
     process::current_process,
 };
-use core::time::Duration;
 use ostd::mm::{FallibleVmRead, FallibleVmWrite, VmReader, VmWriter};
 use smoltcp::wire::{IpAddress, IpEndpoint};
 
@@ -176,10 +175,14 @@ impl Socket {
         dontwait: bool,
         mut f: impl FnMut(&mut Inner, &mut Network) -> Result<T>,
     ) -> Result<T> {
-        let timeout = (dontwait || self.0.lock().nonblock).then_some(Duration::ZERO);
+        // Nonblocking calls perform one attempt. Only blocking calls need
+        // the wait queue and its signal/deadline checks.
+        if dontwait || self.0.lock().nonblock {
+            return self.with(f);
+        }
         let proc = current_process();
         let space = proc.memory_space();
-        events::wait(&proc, timeout, || {
+        events::wait(&proc, None, || {
             self.with(|s, n| {
                 space.vm_space().activate();
                 match f(s, n) {
