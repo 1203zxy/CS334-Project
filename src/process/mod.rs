@@ -1,4 +1,5 @@
 mod elf;
+mod service;
 mod heap;
 mod status;
 mod thread;
@@ -88,6 +89,7 @@ pub struct Process {
     /// The thread of this process
     task: Once<Arc<Task>>,
     group: thread::Group,
+    pub(crate) service: service::Service,
     /// File table
     file_table: Mutex<FileTable>,
 
@@ -135,6 +137,7 @@ impl Process {
             status: ProcessStatus::new(),
             task: Once::new(),
             group: thread::Group::new(),
+            service: service::Service::new(),
             memory_space: Mutex::new(Arc::new(memory_space)),
             heap,
             parent_process: Mutex::new(Weak::new()),
@@ -162,6 +165,7 @@ impl Process {
         };
 
         let child_process = Arc::new(Process {
+            service: self.service.fork(),
             pid: alloc_pid(),
             status: ProcessStatus::new(),
             task: Once::new(),
@@ -205,6 +209,7 @@ impl Process {
         let space = Arc::new(mut_space);
         space.vm_space().activate();
         *self.memory_space.lock() = space;
+        self.service.reset();
         self.heap.reset_to(heap_base(binary), 64 * 1024 * 1024);
         *current_thread().fpu.lock() = FpuContext::new();
         current_thread().clear_tid.store(0, Ordering::Release);
@@ -363,6 +368,7 @@ fn create_user_task(data: Arc<Thread>, user_context: Box<UserContext>) -> Result
         let thread = current_thread();
         let process = thread.process();
         let mut user_mode = UserMode::new(*user_context);
+        let mut saved = None;
         while thread.running() && !process.exiting() {
             let memory = process.memory_space();
             thread.fpu.lock().load();
@@ -391,7 +397,27 @@ fn create_user_task(data: Arc<Thread>, user_context: Box<UserContext>) -> Result
                     }
                 }
                 ReturnReason::UserSyscall => {
-                    crate::syscall::handle_syscall(user_mode.context_mut(), &process);
+                    let ctx = user_mode.context_mut();
+                    if ctx.a7() == 139 {
+                        if let Some((regs, fp)) = saved.take() {
+                            *ctx = regs;
+                            *thread.fpu.lock() = fp;
+                            continue;
+                        }
+                    }
+                    crate::syscall::handle_syscall(ctx, &process);
+                    // A successful exec replaces the interrupted image.
+                    if saved.is_some() && !Arc::ptr_eq(&memory, &process.memory_space()) {
+                        saved = None;
+                    }
+                    let handler = thread.term_handler.load(Ordering::Relaxed);
+                    if handler != 0 {
+                        thread.term_handler.store(0, Ordering::Relaxed);
+                        saved = Some((ctx.clone(), thread.fpu.lock().clone()));
+                        if process.service.deliver(&process, ctx, thread.tid, handler).is_err() {
+                            process.exit_group(11);
+                        }
+                    }
                 }
                 ReturnReason::KernelEvent => Task::yield_now(),
             }

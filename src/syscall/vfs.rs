@@ -9,7 +9,7 @@ use crate::{
     process::Process,
 };
 
-pub fn copy_to_user(proc: &Arc<Process>, addr: usize, data: &[u8]) -> Result<()> {
+pub fn copy_to_user(proc: &Process, addr: usize, data: &[u8]) -> Result<()> {
     if data.is_empty() {
         return Ok(());
     }
@@ -24,7 +24,7 @@ pub fn copy_to_user(proc: &Arc<Process>, addr: usize, data: &[u8]) -> Result<()>
     Ok(())
 }
 
-pub fn copy_from_user(proc: &Arc<Process>, addr: usize, out: &mut [u8]) -> Result<()> {
+pub fn copy_from_user(proc: &Process, addr: usize, out: &mut [u8]) -> Result<()> {
     if out.is_empty() {
         return Ok(());
     }

@@ -143,6 +143,7 @@ pub(super) fn dispatch(n: usize, args: [usize; 6], p: &Process) -> Result<Syscal
             }
             used
         }
+        71 => sendfile(p, a, b, c, d)?,
         67 | 68 => {
             if (d as isize) < 0 {
                 return Err(invalid());
@@ -423,4 +424,40 @@ fn record_lock(p: &Process, fd: usize, cmd: usize, addr: usize) -> Result<()> {
             .map_err(|_| bad())?;
     }
     Ok(())
+}
+
+// A short transfer is legal. Advance only by the bytes accepted by the
+// destination, including when a nonblocking socket runs out of buffer space.
+fn sendfile(p: &Process, out: usize, input: usize, offset: usize, count: usize) -> Result<usize> {
+    let src = file(p, input)?;
+    let dst = file(p, out)?;
+    if src.access_flags() & 3 == 1 {
+        return Err(Error::new(Errno::EBADF));
+    }
+    if dst.access_flags() & 1024 != 0 || Arc::ptr_eq(&src, &dst) {
+        return Err(Error::new(Errno::EINVAL));
+    }
+    let node = src.as_inode().ok_or(Error::new(Errno::EINVAL))?;
+    let pos = if offset == 0 {
+        src.seek(0, 1)?
+    } else {
+        let mut raw = [0; 8];
+        super::vfs::copy_from_user(p, offset, &mut raw)?;
+        usize::from_ne_bytes(raw)
+    };
+    if pos > isize::MAX as usize {
+        return Err(Error::new(Errno::EINVAL));
+    }
+    let mut buf = alloc::vec![0u8; count.min(16384)];
+    let n = node.read_at(pos, ostd::mm::VmWriter::from(buf.as_mut_slice()).to_fallible())?;
+    if n == 0 {
+        return Ok(0);
+    }
+    let sent = dst.write(VmReader::from(&buf[..n]).to_fallible())?;
+    if offset == 0 {
+        src.seek(sent as isize, 1)?;
+    } else {
+        super::vfs::copy_to_user(p, offset, &(pos + sent).to_ne_bytes())?;
+    }
+    Ok(sent)
 }

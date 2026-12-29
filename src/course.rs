@@ -143,7 +143,7 @@ fn run_process(
     program: &[u8],
     args: &[&[u8]],
     env: &[&[u8]],
-) -> Option<Outcome> {
+) -> Option<(Outcome, bool)> {
     use crate::fs::{
         self, InodeType,
         access::{Credentials, FsContext, Permissions},
@@ -227,13 +227,17 @@ fn run_process(
             .insert(fs::file_table::FileEntry::new(alloc::sync::Arc::new(input)))
             .ok()?;
     }
+    if request.file(b"plic").is_some() {
+        process.service.enable();
+    }
     process.run();
     let status = process.join();
-    Some(if status & 127 == 0 {
+    let outcome = if status & 127 == 0 {
         Outcome::Exit((status >> 8) as usize)
     } else {
         Outcome::Fault
-    })
+    };
+    Some((outcome, process.service.delivered()))
 }
 
 fn execute(request: &Request<'_>, nonce: &str, case: &str) -> Outcome {
@@ -281,8 +285,9 @@ fn execute(request: &Request<'_>, nonce: &str, case: &str) -> Outcome {
             return Outcome::Fault;
         }
     }
-    let outcome = run_process(request, program, &args, &env).unwrap_or(Outcome::Fault);
-    crate::net::finish();
+    let (outcome, stopped) = run_process(request, program, &args, &env)
+        .unwrap_or((Outcome::Fault, false));
+    crate::net::finish(stopped);
     if let Some(disk) = disk {
         if let Err(e) = disk.unmount() {
             ostd::early_println!("VFS unmount failed {:?}", e.code);

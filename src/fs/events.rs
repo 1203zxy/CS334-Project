@@ -24,7 +24,7 @@ pub fn wait<T>(
     CHANGED.wait_until(|| {
         // Another address space may have run on this CPU while we slept.
         space.vm_space().activate();
-        if proc.exiting() {
+        if proc.exiting() || proc.service.interrupt() {
             return Some(Err(Error::new(Errno::EINTR)));
         }
         match check() {

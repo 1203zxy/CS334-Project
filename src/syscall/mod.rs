@@ -59,7 +59,7 @@ pub fn handle_syscall(user_context: &mut UserContext, current_process: &Arc<Proc
     );
 
     let ret: Result<SyscallReturn> = match user_context.a7() {
-        n @ (17 | 23..=25 | 34 | 35 | 38 | 45 | 46 | 48..=50 | 52 | 53 | 61 | 62 | 67 | 68 | 79 | 80 | 82 | 83 | 148 | 150 | 166 | 174..=177 | 276 | 439) => files::dispatch(n, args, current_process),
+        n @ (17 | 23..=25 | 34 | 35 | 38 | 45 | 46 | 48..=50 | 52 | 53 | 61 | 62 | 67 | 68 | 71 | 79 | 80 | 82 | 83 | 148 | 150 | 166 | 174..=177 | 276 | 439) => files::dispatch(n, args, current_process),
         7 => poll::sys_poll(args[0], args[1], args[2] as i32, current_process),
         n @ (19..=22 | 441) => events::dispatch(n, args, current_process),
         72 => poll::sys_pselect6(args, current_process),
@@ -98,7 +98,8 @@ pub fn handle_syscall(user_context: &mut UserContext, current_process: &Arc<Proc
         123 => misc::sys_sched_getaffinity(args[0] as i32, args[1], args[2], current_process),
         129..=132 => misc::sys_noop(),
         133 => Err(Error::new(Errno::EINTR)),
-        134..=136 | 138 | 139 => misc::sys_noop(),
+        134 if args[0] == 15 => current_process.service.sigaction(current_process, args),
+        134..=136 | 138 => misc::sys_noop(),
         137 => Err(Error::new(Errno::EAGAIN)),
         143..=147 | 149 | 151 | 152 => misc::sys_noop(),
         153 => misc::sys_times(args[0], current_process),

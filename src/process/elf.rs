@@ -13,6 +13,7 @@ use crate::{
 };
 
 const STACK_TOP: usize = 0x3fff_f000;
+pub(super) const SIGRETURN: usize = STACK_TOP;
 const MAX_IMAGE: usize = 64 * 1024 * 1024;
 const PIE_BASE: usize = 0x2000_0000;
 const INTERP_BASE: usize = 0x3e00_0000;
@@ -294,6 +295,10 @@ pub fn create_user_space(
     space
         .map(VmArea::new(top_page, STACK_TOP_PAGES, PageFlags::RW))
         .write_bytes(0, stack.as_slice())
+        .map_err(|_| format_error())?;
+    // RV64 rt_sigreturn trampoline. The user stack stays non-executable.
+    space.map(VmArea::new(SIGRETURN, 1, PageFlags::R | PageFlags::X))
+        .write_bytes(0, &[0x93, 0x08, 0xb0, 0x08, 0x73, 0, 0, 0])
         .map_err(|_| format_error())?;
     let mut context = UserContext::default();
     context.set_stack_pointer(top_page + sp);

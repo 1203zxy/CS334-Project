@@ -217,7 +217,7 @@ pub fn service() {
     }
 }
 
-pub fn finish() {
+pub fn finish(stopped: bool) {
     if let Some(net) = NETWORK.get() {
         let mut net = net.lock();
         if let Some(mut dev) = net.ethernet.take() {
@@ -240,7 +240,7 @@ pub fn finish() {
                 }
                 ostd::task::Task::yield_now();
             }
-            ostd::early_println!("TRIAL ipv4 virtio-net rx={} tx={} stop=0", dev.rx, dev.tx);
+            ostd::early_println!("TRIAL ipv4 virtio-net rx={} tx={} stop={}", dev.rx, dev.tx, stopped as u8);
         }
     }
 }

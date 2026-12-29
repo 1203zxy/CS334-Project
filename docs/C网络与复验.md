@@ -1,4 +1,4 @@
-# C4 和 C5 的 IPv4/TCP 实现与复验
+# C4 至 C6 的 IPv4/TCP 实现与复验
 
 内核使用 [smoltcp 0.12.0](https://crates.io/crates/smoltcp/0.12.0)（[0BSD](https://github.com/smoltcp-rs/smoltcp/blob/v0.12.0/LICENSE-0BSD.txt)）。Cargo.toml 关闭默认功能，启用 alloc、medium-ip、medium-ethernet、proto-ipv4 和 socket-tcp。依赖版本与校验值保存在 Cargo.lock。新机器首次构建需要联网获取依赖或预置 Cargo 缓存。
 
@@ -8,7 +8,7 @@
 - `src/net/device.rs` 将课程网卡的以太网帧交给协议栈。主核空闲任务推进 ARP、TCP 握手、数据传输、重传和关闭。中断回调只确认设备中断和计数。退出时记录实际收发包数。
 - `src/net/socket.rs` 将一个打开的 socket 与协议栈句柄关联。每个监听槽可处理一次握手，accept 取走已建立连接并补入新槽。每个接口每个监听端口最多 16 个槽，TCP 句柄总数上限 256，收发缓冲各 16 KiB。最后一个引用释放时关闭写端，保留协议状态以发送剩余数据和 FIN。
 - `src/syscall/socket.rs` 处理 RV64 地址、选项、消息和描述符。通过文件表共享非阻塞状态，各描述符独立保存 CLOEXEC。等待期间释放 socket 与协议栈锁。poll、select 和 epoll 共用 C3 的就绪查询。
-- 范围限于 IPv4 TCP 和直连子网。未实现 UDP、IPv6、Unix 域套接字、辅助消息及完整 Linux socket 选项。nginx 服务停止与应用验收属于 C6。
+- 范围限于 IPv4 TCP 和直连子网。未实现 UDP、IPv6、Unix 域套接字、辅助消息及完整 Linux socket 选项。
 
 ## 测试
 
@@ -21,3 +21,17 @@ python3 tests/tcp_probe.py finaltap
 ```
 
 RV64 客户机先检查本机拒绝连接，随后主动连接外端，验证非阻塞 connect、SO_ERROR、消息收发与 MSG_PEEK。宿主同时连接四路，每路发送 65536 字节随机数据并半关闭，客户机通过 epoll 和 accept4 接收四条连接，宿主逐字节核对回传内容和 EOF。guest.log 应记录 tcp ok、非零收发计数和正常退出。此测试不启动 nginx。
+
+## C6 nginx
+
+在课程环境的仓库根目录执行以下命令。
+
+```sh
+sudo bash tools/network-apps.sh "$(id -un)" "$PWD" "$PWD/resources" nginx
+```
+
+外部客户端在 ApacheBench 前后各用 8 个并发连接，每条连接连续请求两次并核对正文。quick 验收还要求 ApacheBench 完成 240 次请求，检查失败数、非 2xx 响应、正文长度和连接复用。正式性能测量另行执行。
+
+- RV64 `sendfile` 从可读 inode 分批读入至多 16 KiB，再交给目标描述符。按实际写入量更新指定偏移或源文件位置，支持非阻塞短写。
+- 课程网络进程注册 SIGTERM 处理函数后，在事件等待期间检查 OpenSBI 串口。宿主发送 EOT 时，等待返回 EINTR，内核保存被中断线程的寄存器和浮点状态，切换到用户处理函数。处理函数通过只读可执行页上的 `rt_sigreturn` 恢复上下文。退出码来自进程自身，网络收发计数在回收后输出。
+- 该路径仅支持课程服务单次停止。提供 siginfo，未实现用户可编辑的 ucontext、备用信号栈、完整信号屏蔽与嵌套投递。
