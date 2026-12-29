@@ -274,7 +274,15 @@ fn execute(request: &Request<'_>, nonce: &str, case: &str) -> Outcome {
     let Ok(disk) = mount else {
         return Outcome::Fault;
     };
+    if let Some(raw) = request.file(b"plic") {
+        let parent = core::str::from_utf8(raw).ok().and_then(|s| s.parse().ok());
+        let network = request.file(b"network").filter(|s| !s.is_empty()).unwrap_or(b"192.0.2.2/30");
+        if !parent.is_some_and(|id| crate::net::attach(id, network).is_ok()) {
+            return Outcome::Fault;
+        }
+    }
     let outcome = run_process(request, program, &args, &env).unwrap_or(Outcome::Fault);
+    crate::net::finish();
     if let Some(disk) = disk {
         if let Err(e) = disk.unmount() {
             ostd::early_println!("VFS unmount failed {:?}", e.code);

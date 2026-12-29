@@ -57,6 +57,9 @@ pub enum Errno {
     EUNATCH = 49,      // Protocol driver not attached
     ENOCSI = 50,       // No CSI structure available
     EL2HLT = 51,       // Level 2 halted
+    ENOTSOCK = 88,
+    ENOPROTOOPT = 92,
+    EALREADY = 114,
     EDESTADDRREQ = 89, // Destination address required
     EMSGSIZE = 90,     // Message too long
     EPROTONOSUPPORT = 93,

@@ -18,6 +18,7 @@ mod process;
 mod progs;
 mod syscall;
 mod devices;
+mod net;
 mod course;
 
 #[panic_handler]

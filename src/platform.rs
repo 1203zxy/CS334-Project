@@ -52,6 +52,7 @@ fn spawn(cpu: u32, f: fn()) -> Arc<Task> {
     let target = CpuId::new(cpu);
     let worker = TaskOptions::new(f).data(target).spawn().expect("probe task");
     TaskOptions::new(move || loop {
+        if cpu == 0 { crate::net::service(); }
         if cpu == 1 && STAGE.load(Acquire) >= 3 && !AP_IDLE.load(Relaxed) {
             AP_IDLE.store(true, Release);
         }

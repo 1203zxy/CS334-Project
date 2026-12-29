@@ -1,5 +1,6 @@
 mod files;
 mod events;
+mod socket;
 mod brk;
 mod clone;
 mod exec;
@@ -147,11 +148,7 @@ pub fn handle_syscall(user_context: &mut UserContext, current_process: &Arc<Proc
         94 => sys_exit(args[0] as u32, current_process),
         113 => sys_clock_gettime(args[0] as _, args[1] as _, current_process),
         56 => open::sys_openat(args[0] as _, args[1] as _, args[2] as _, args[3] as _, current_process),
-        // Network syscalls are provided by the network teammate.
-        n @ (198..=212 | 242 | 243 | 269) => {
-            let _ = n;
-            Err(Error::new(Errno::ENOSYS))
-        }
+        n @ (198 | 200..=212 | 242) => socket::dispatch(n, args, current_process),
         _ => Err(Error::new(Errno::ENOSYS)),
     };
 
@@ -199,11 +196,19 @@ fn sys_ioctl(
     arg: usize,
     process: &Arc<Process>,
 ) -> Result<SyscallReturn> {
-    {
-        let table = process.file_table();
-        table.get(fd).ok_or_else(|| Error::new(Errno::EBADF))?;
+    let file = process.file_table().get(fd).ok_or(Error::new(Errno::EBADF))?.file().clone();
+    if let Some(socket) = file.as_socket() {
+        match request {
+            0x541b => vfs::copy_to_user(process, arg, &socket.available()?.to_ne_bytes())?,
+            0x5421 => {
+                let mut raw = [0; 4];
+                vfs::copy_from_user(process, arg, &mut raw)?;
+                file.set_status_flags(if i32::from_ne_bytes(raw) != 0 { 0x800 } else { 0 })?;
+            }
+            _ => return Err(Error::new(Errno::ENOTTY)),
+        }
+        return Ok(SyscallReturn(0));
     }
-    let _ = (request, arg);
     // The course console is not a full terminal.  Report ENOTTY so that
     // programs such as sqlite3 keep non-interactive, machine-readable output
     // instead of switching to line editing or table formatting.

@@ -167,7 +167,7 @@ const NET_HEADER: usize = 12;
 const FRAME_MAX: usize = 1514;
 const FRAME_MIN: usize = 14;
 const PROBE_LEN: usize = 64;
-const MAC: [u8; 6] = [2, 0, 0, 0, 5, 2];
+pub(crate) const MAC: [u8; 6] = [2, 0, 0, 0, 5, 2];
 const PEER: [u8; 6] = [2, 0, 0, 0, 5, 1];
 const ETHERTYPE: [u8; 2] = [0x88, 0xb5];
 
