@@ -1,4 +1,5 @@
 mod files;
+mod events;
 mod brk;
 mod clone;
 mod exec;
@@ -59,8 +60,9 @@ pub fn handle_syscall(user_context: &mut UserContext, current_process: &Arc<Proc
     let ret: Result<SyscallReturn> = match user_context.a7() {
         n @ (17 | 23..=25 | 34 | 35 | 38 | 45 | 46 | 48..=50 | 52 | 53 | 61 | 62 | 67 | 68 | 79 | 80 | 82 | 83 | 148 | 150 | 166 | 174..=177 | 276 | 439) => files::dispatch(n, args, current_process),
         7 => poll::sys_poll(args[0], args[1], args[2] as i32, current_process),
-        72 => Err(Error::new(Errno::ENOSYS)),
-        73 => poll::sys_ppoll(args[0], args[1], args[2], args[3], current_process),
+        n @ (19..=22 | 441) => events::dispatch(n, args, current_process),
+        72 => poll::sys_pselect6(args, current_process),
+        73 => poll::sys_ppoll(args, current_process),
         43 => {
             vfs::copy_to_user(current_process, args[0], &[0u8; 120]).map(|_| SyscallReturn(0))
         }
@@ -146,7 +148,7 @@ pub fn handle_syscall(user_context: &mut UserContext, current_process: &Arc<Proc
         113 => sys_clock_gettime(args[0] as _, args[1] as _, current_process),
         56 => open::sys_openat(args[0] as _, args[1] as _, args[2] as _, args[3] as _, current_process),
         // Network syscalls are provided by the network teammate.
-        n @ (19..=22 | 198..=212 | 242 | 243 | 269 | 441) => {
+        n @ (198..=212 | 242 | 243 | 269) => {
             let _ = n;
             Err(Error::new(Errno::ENOSYS))
         }

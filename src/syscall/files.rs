@@ -195,6 +195,10 @@ pub(super) fn dispatch(n: usize, args: [usize; 6], p: &Process) -> Result<Syscal
                 0
             }
             3 => file(p, a)?.access_flags() as usize,
+            4 => {
+                file(p, a)?.set_status_flags(c as u32)?;
+                0
+            }
             5..=7 => {
                 record_lock(p, a, b, c)?;
                 0

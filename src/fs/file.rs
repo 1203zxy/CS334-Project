@@ -24,6 +24,17 @@ pub trait FileLike: Sync + Send {
         0
     }
 
+    /// Read/write edge generations and readiness must be sampled under the same lock.
+    fn poll_snapshot(&self, mask: i16) -> (i16, [u64; 2]) {
+        (self.poll_ready(mask), [0; 2])
+    }
+
+    fn as_epoll(&self) -> Option<&super::epoll::Epoll> { None }
+
+    fn set_status_flags(&self, _flags: u32) -> Result<()> {
+        Err(Error::new(Errno::EINVAL))
+    }
+
     fn access_flags(&self) -> u32 { 0 }
     fn seek(&self, _offset: isize, _whence: usize) -> Result<usize> {
         Err(Error::new(Errno::ESPIPE))

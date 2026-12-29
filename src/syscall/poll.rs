@@ -1,17 +1,13 @@
-use alloc::{sync::Arc, vec, vec::Vec};
+use alloc::{sync::Arc, vec};
 use core::time::Duration;
 
-use ostd::{
-    mm::Vaddr,
-    task::Task,
-    timer::Jiffies,
-};
+use ostd::mm::Vaddr;
 
 use crate::{
     error::{Errno, Error, Result},
-    fs::POLLNVAL,
+    fs::{POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, events, file_table::MAX_FDS},
     process::Process,
-    syscall::{vfs, SyscallReturn},
+    syscall::{SyscallReturn, vfs},
 };
 
 const POLLFD_SIZE: usize = 8;
@@ -36,18 +32,26 @@ fn write_u16(bytes: &mut [u8], offset: usize, value: u16) {
     bytes[offset + 1] = raw[1];
 }
 
-fn read_timespec(proc: &Arc<Process>, addr: Vaddr) -> Result<Option<Duration>> {
+pub(super) fn read_timespec(proc: &Arc<Process>, addr: usize) -> Result<Option<Duration>> {
     if addr == 0 {
-        return Ok(None);
+        Ok(None)
+    } else {
+        super::misc::sleep_duration(proc, addr).map(Some)
     }
-    let mut raw = [0u8; 16];
-    vfs::copy_from_user(proc, addr, &mut raw)?;
-    let sec = i64::from_le_bytes(raw[0..8].try_into().unwrap());
-    let nsec = i64::from_le_bytes(raw[8..16].try_into().unwrap());
-    if sec < 0 || nsec < 0 || nsec >= 1_000_000_000 {
+}
+
+pub(super) fn milliseconds(ms: i32) -> Option<Duration> {
+    (ms >= 0).then(|| Duration::from_millis(ms as u64))
+}
+
+pub(super) fn validate_mask(proc: &Arc<Process>, addr: usize, size: usize) -> Result<()> {
+    if addr == 0 {
+        return Ok(());
+    }
+    if size != 8 {
         return Err(Error::new(Errno::EINVAL));
     }
-    Ok(Some(Duration::new(sec as u64, nsec as u32)))
+    vfs::copy_from_user(proc, addr, &mut [0; 8])
 }
 
 fn poll_impl(
@@ -68,8 +72,7 @@ fn poll_impl(
         vfs::copy_from_user(proc, fds_addr, &mut fds)?;
     }
 
-    let start = Jiffies::elapsed().as_duration();
-    loop {
+    let ready = events::wait(proc, timeout, || {
         let mut ready = 0usize;
         {
             let table = proc.file_table();
@@ -92,48 +95,78 @@ fn poll_impl(
             }
         }
 
-        let timed_out = match timeout {
-            Some(duration) => {
-                duration.is_zero()
-                    || Jiffies::elapsed()
-                        .as_duration()
-                        .saturating_sub(start)
-                        >= duration
-            }
-            None => false,
-        };
+        Ok((ready > 0).then_some(ready))
+    })?;
+    vfs::copy_to_user(proc, fds_addr, &fds)?;
+    Ok(SyscallReturn(ready.unwrap_or(0) as isize))
+}
 
-        if ready > 0 || timed_out {
-            if nfds > 0 {
-                vfs::copy_to_user(proc, fds_addr, &fds)?;
-            }
-            return Ok(SyscallReturn(ready as isize));
+pub fn sys_ppoll(args: [usize; 6], proc: &Arc<Process>) -> Result<SyscallReturn> {
+    let [fds, nfds, timeout, mask, size, _] = args;
+    validate_mask(proc, mask, size)?;
+    poll_impl(proc, fds, nfds, read_timespec(proc, timeout)?)
+}
+
+pub fn sys_poll(fds: Vaddr, nfds: usize, ms: i32, proc: &Arc<Process>) -> Result<SyscallReturn> {
+    poll_impl(proc, fds, nfds, milliseconds(ms))
+}
+
+pub fn sys_pselect6(args: [usize; 6], proc: &Arc<Process>) -> Result<SyscallReturn> {
+    let [nfds, read, write, except, ts, mask] = args;
+    if nfds > MAX_FDS {
+        return Err(Error::new(Errno::EINVAL));
+    }
+    if mask != 0 {
+        let mut raw = [0; 16];
+        vfs::copy_from_user(proc, mask, &mut raw)?;
+        validate_mask(
+            proc,
+            usize::from_le_bytes(raw[..8].try_into().unwrap()),
+            usize::from_le_bytes(raw[8..].try_into().unwrap()),
+        )?;
+    }
+    let timeout = read_timespec(proc, ts)?;
+    let bytes = nfds.div_ceil(64) * 8;
+    let addresses = [read, write, except];
+    let mut input = vec![0u8; 3 * bytes];
+    let mut output = vec![0u8; 3 * bytes];
+    for (i, &addr) in addresses.iter().enumerate() {
+        if addr != 0 {
+            vfs::copy_from_user(proc, addr, &mut input[i * bytes..(i + 1) * bytes])?;
         }
-
-        Task::yield_now();
     }
-}
-
-pub fn sys_ppoll(
-    fds_addr: Vaddr,
-    nfds: usize,
-    timeout_addr: Vaddr,
-    sigmask_addr: Vaddr,
-    proc: &Arc<Process>,
-) -> Result<SyscallReturn> {
-    if sigmask_addr != 0 {
-        let mut raw = [0u8; 8];
-        vfs::copy_from_user(proc, sigmask_addr, &mut raw)?;
+    const POLLPRI: i16 = 2;
+    let masks = [POLLIN | POLLHUP | POLLERR, POLLOUT | POLLERR, POLLPRI];
+    let ready = events::wait(proc, timeout, || {
+        let table = proc.file_table();
+        let mut count = 0;
+        for fd in 0..nfds {
+            let bit = 1 << (fd % 8);
+            let interested = |i: usize| input[i * bytes + fd / 8] & bit != 0;
+            let mut requested = 0;
+            for (i, &mask) in masks.iter().enumerate() {
+                if interested(i) {
+                    requested |= mask;
+                }
+            }
+            if requested == 0 {
+                continue;
+            }
+            let entry = table.get(fd as i32).ok_or(Error::new(Errno::EBADF))?;
+            let revents = entry.file().poll_ready(requested);
+            for (i, &mask) in masks.iter().enumerate() {
+                if interested(i) && revents & mask != 0 {
+                    output[i * bytes + fd / 8] |= bit;
+                    count += 1;
+                }
+            }
+        }
+        Ok((count > 0).then_some(count))
+    })?;
+    for (i, &addr) in addresses.iter().enumerate() {
+        if addr != 0 {
+            vfs::copy_to_user(proc, addr, &output[i * bytes..(i + 1) * bytes])?;
+        }
     }
-    let timeout = read_timespec(proc, timeout_addr)?;
-    poll_impl(proc, fds_addr, nfds, timeout)
-}
-
-pub fn sys_poll(fds_addr: Vaddr, nfds: usize, timeout_ms: i32, proc: &Arc<Process>) -> Result<SyscallReturn> {
-    let timeout = if timeout_ms < 0 {
-        None
-    } else {
-        Some(Duration::from_millis(timeout_ms as u64))
-    };
-    poll_impl(proc, fds_addr, nfds, timeout)
+    Ok(SyscallReturn(ready.unwrap_or(0) as isize))
 }

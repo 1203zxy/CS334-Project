@@ -22,6 +22,7 @@ struct State {
     bytes: VecDeque<u8>,
     writer_open: bool,
     reader_open: bool,
+    edges: [u64; 2],
 }
 
 impl Pipe {
@@ -31,6 +32,7 @@ impl Pipe {
                 bytes: VecDeque::new(),
                 writer_open: true,
                 reader_open: true,
+                edges: [0; 2],
             }),
             readable: WaitQueue::new(),
             writable: WaitQueue::new(),
@@ -43,6 +45,7 @@ impl Drop for PipeWriter {
     fn drop(&mut self) {
         self.0.queue.lock().writer_open = false;
         self.0.readable.wake_all();
+        super::events::notify();
     }
 }
 
@@ -50,11 +53,16 @@ impl Drop for PipeReader {
     fn drop(&mut self) {
         self.0.queue.lock().reader_open = false;
         self.0.writable.wake_all();
+        super::events::notify();
     }
 }
 
 impl FileLike for PipeWriter {
     fn poll_ready(&self, events: i16) -> i16 {
+        self.poll_snapshot(events).0
+    }
+
+    fn poll_snapshot(&self, events: i16) -> (i16, [u64; 2]) {
         let state = self.0.queue.lock();
         let mut revents = 0;
         if !state.reader_open {
@@ -62,7 +70,7 @@ impl FileLike for PipeWriter {
         } else if events & POLLOUT != 0 && state.bytes.len() < 65536 {
             revents |= POLLOUT;
         }
-        revents
+        (revents, state.edges)
     }
 
     fn read(&self, _writer: VmWriter) -> Result<usize> {
@@ -89,6 +97,9 @@ impl FileLike for PipeWriter {
                 continue;
             }
             let count = source.remain().min(available);
+            if state.bytes.is_empty() {
+                state.edges[0] = state.edges[0].wrapping_add(1);
+            }
             for _ in 0..count {
                 state
                     .bytes
@@ -97,6 +108,7 @@ impl FileLike for PipeWriter {
             total += count;
             drop(state);
             self.0.readable.wake_all();
+            super::events::notify();
         }
         Ok(total)
     }
@@ -106,6 +118,10 @@ impl FileLike for PipeWriter {
 
 impl FileLike for PipeReader {
     fn poll_ready(&self, events: i16) -> i16 {
+        self.poll_snapshot(events).0
+    }
+
+    fn poll_snapshot(&self, events: i16) -> (i16, [u64; 2]) {
         let state = self.0.queue.lock();
         let mut revents = 0;
         if !state.bytes.is_empty() && events & POLLIN != 0 {
@@ -114,7 +130,7 @@ impl FileLike for PipeReader {
         if !state.writer_open {
             revents |= POLLHUP;
         }
-        revents
+        (revents, state.edges)
     }
 
     fn read(&self, mut output: VmWriter) -> Result<usize> {
@@ -135,6 +151,9 @@ impl FileLike for PipeReader {
                     .vm_space()
                     .activate();
                 let count = output.avail().min(state.bytes.len());
+                if state.bytes.len() == 65536 && count != 0 {
+                    state.edges[1] = state.edges[1].wrapping_add(1);
+                }
                 for _ in 0..count {
                     if output.write_val(state.bytes.front().unwrap()).is_err() {
                         return Some(Err(Error::new(Errno::EFAULT)));
@@ -145,6 +164,7 @@ impl FileLike for PipeReader {
             })
             .inspect(|_| {
                 self.0.writable.wake_all();
+                super::events::notify();
             })
     }
 
