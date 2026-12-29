@@ -39,7 +39,9 @@ fn index(cpu: CpuId) -> usize {
 
 impl Scheduler<Task> for PinnedFifo {
     fn enqueue(&self, task: TaskRef, _: EnqueueFlags) -> Option<CpuId> {
-        let requested = task.data().downcast_ref::<CpuId>().copied().unwrap_or_else(CpuId::bsp);
+        let requested = task.data().downcast_ref::<CpuId>().copied()
+            .or_else(|| task.data().downcast_ref::<Arc<crate::process::Thread>>().map(|t| t.cpu))
+            .unwrap_or_else(CpuId::bsp);
         // Recheck queued state while holding the target queue lock, as a
         // running task may be transitioning to sleep when another CPU wakes it.
         let target = task.schedule_info().cpu.set_if_is_none(requested)

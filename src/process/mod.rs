@@ -1,6 +1,8 @@
 mod elf;
 mod heap;
 mod status;
+mod thread;
+pub(crate) use thread::{Thread, current_thread};
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -30,14 +32,7 @@ static PROCESS_TABLE: Mutex<BTreeMap<Pid, Arc<Process>>> = Mutex::new(BTreeMap::
 
 #[inline]
 pub fn current_process() -> Arc<Process> {
-    let current = Task::current().unwrap();
-    current
-        .data()
-        .downcast_ref::<Weak<Process>>()
-        .unwrap()
-        .upgrade()
-        .unwrap()
-        .clone()
+    current_thread().process()
 }
 
 pub fn process_count() -> usize {
@@ -92,7 +87,7 @@ pub struct Process {
     status: ProcessStatus,
     /// The thread of this process
     task: Once<Arc<Task>>,
-    fpu: Mutex<FpuContext>,
+    group: thread::Group,
     /// File table
     file_table: Mutex<FileTable>,
 
@@ -139,7 +134,7 @@ impl Process {
             pid: alloc_pid(),
             status: ProcessStatus::new(),
             task: Once::new(),
-            fpu: Mutex::new(FpuContext::new()),
+            group: thread::Group::new(),
             memory_space: Mutex::new(Arc::new(memory_space)),
             heap,
             parent_process: Mutex::new(Weak::new()),
@@ -149,7 +144,7 @@ impl Process {
             file_table: Mutex::new(FileTable::new_with_standard_io()),
         });
 
-        let task = create_user_task(&process, Box::new(user_context));
+        let task = create_user_task(Thread::leader(&process, FpuContext::new()), Box::new(user_context))?;
         process.task.call_once(|| task);
         process.status.set_runnable();
         PROCESS_TABLE.lock().insert(process.pid(), process.clone());
@@ -170,7 +165,7 @@ impl Process {
             pid: alloc_pid(),
             status: ProcessStatus::new(),
             task: Once::new(),
-            fpu: Mutex::new(self.fpu.lock().clone()),
+            group: thread::Group::new(),
             memory_space: Mutex::new(Arc::new(memory_space)),
             heap: self.heap.clone(),
             parent_process: Mutex::new(Arc::downgrade(self)),
@@ -181,7 +176,7 @@ impl Process {
             fs: self.fs.fork(),
         });
 
-        let task = create_user_task(&child_process, Box::new(user_context));
+        let task = create_user_task(Thread::leader(&child_process, current_thread().fpu.lock().clone()), Box::new(user_context)).expect("fork task");
         child_process.task.call_once(|| task);
         child_process.status.set_runnable();
 
@@ -197,6 +192,7 @@ impl Process {
 
     pub fn exec(&self, binary: &[u8], path: &[u8], args: &[alloc::vec::Vec<u8>],
                 env: &[alloc::vec::Vec<u8>]) -> Result<UserContext> {
+        if !self.group.single() { return Err(Error::new(Errno::EBUSY)); }
         let interpreter = interpreter_image(binary, &self.fs)?;
         let (mut_space, context) = elf::create_user_space(
             binary,
@@ -210,7 +206,8 @@ impl Process {
         space.vm_space().activate();
         *self.memory_space.lock() = space;
         self.heap.reset_to(heap_base(binary), 64 * 1024 * 1024);
-        *self.fpu.lock() = FpuContext::new();
+        *current_thread().fpu.lock() = FpuContext::new();
+        current_thread().clear_tid.store(0, Ordering::Release);
         Ok(context)
     }
 
@@ -260,7 +257,7 @@ impl Process {
         self.parent_process.lock().upgrade()
     }
 
-    pub fn exit(&self, exit_code: u32) {
+    fn exit(&self, exit_code: u32) {
         if self.status.is_zombie() {
             return;
         }
@@ -351,7 +348,7 @@ impl Process {
     }
 }
 
-fn create_user_task(process: &Arc<Process>, user_context: Box<UserContext>) -> Arc<Task> {
+fn create_user_task(data: Arc<Thread>, user_context: Box<UserContext>) -> Result<Arc<Task>> {
     struct YieldOnInterrupt<'a>(&'a Arc<ostd::mm::VmSpace>);
     impl UserModeHooks for YieldOnInterrupt<'_> {
         fn pre_user_run(&self, _guard: &ostd::irq::DisabledLocalIrqGuard) {
@@ -363,13 +360,15 @@ fn create_user_task(process: &Arc<Process>, user_context: Box<UserContext>) -> A
     }
 
     TaskOptions::new(move || {
-        let process = current_process();
+        let thread = current_thread();
+        let process = thread.process();
         let mut user_mode = UserMode::new(*user_context);
-        while !process.is_zombie() {
+        while thread.running() && !process.exiting() {
             let memory = process.memory_space();
-            process.fpu.lock().load();
+            thread.fpu.lock().load();
             let why = user_mode.execute(&YieldOnInterrupt(memory.vm_space()));
-            process.fpu.lock().save();
+            thread.fpu.lock().save();
+            process.group.record(thread.tid);
             match why {
                 ReturnReason::UserException => {
                     let exception = user_mode.context_mut().take_exception().unwrap();
@@ -388,7 +387,7 @@ fn create_user_task(process: &Arc<Process>, user_context: Box<UserContext>) -> A
                             CpuException::Breakpoint => 5,
                             _ => 11,
                         };
-                        process.exit(signal);
+                        process.exit_group(signal);
                     }
                 }
                 ReturnReason::UserSyscall => {
@@ -397,10 +396,11 @@ fn create_user_task(process: &Arc<Process>, user_context: Box<UserContext>) -> A
                 ReturnReason::KernelEvent => Task::yield_now(),
             }
         }
+        process.finish_thread(&thread);
     })
-    .data(Arc::downgrade(process))
+    .data(data)
     .build()
-    .expect("user task").into()
+    .map(Arc::new).map_err(|_| Error::new(Errno::EAGAIN))
 }
 
 type Pid = usize;

@@ -12,7 +12,8 @@ mod prlimit;
 mod read;
 mod time;
 mod uname;
-mod vfs;
+pub(crate) mod vfs;
+pub(crate) mod futex;
 mod wait4;
 mod write;
 
@@ -79,8 +80,13 @@ pub fn handle_syscall(user_context: &mut UserContext, current_process: &Arc<Proc
         65 => sys_readv(args[0] as i32, args[1], args[2], current_process),
         66 => sys_writev(args[0] as _, args[1] as _, args[2] as _, current_process),
         78 => files::dispatch(78, args, current_process),
-        96 | 178 => Ok(SyscallReturn(current_process.pid() as _)),
-        98 => misc::sys_futex(args[0], args[1], args[2] as u32, args[3], current_process),
+        96 => {
+            let thread = crate::process::current_thread();
+            thread.clear_tid.store(args[0], core::sync::atomic::Ordering::Release);
+            Ok(SyscallReturn(thread.tid as _))
+        }
+        178 => Ok(SyscallReturn(crate::process::current_thread().tid as _)),
+        98 => futex::dispatch(args, current_process),
         99 | 100 | 102 | 103 => misc::sys_noop(),
         101 => misc::sys_nanosleep(args[0], args[1], current_process),
         106 => misc::sys_time(args[0], current_process),
@@ -132,7 +138,11 @@ pub fn handle_syscall(user_context: &mut UserContext, current_process: &Arc<Proc
             Ok(SyscallReturn(0))
         }
         64 => sys_write(args[0] as _, args[1] as _, args[2] as _, current_process),
-        93 | 94 => sys_exit(args[0] as u32, current_process),
+        93 => {
+            crate::process::current_thread().status.store((args[0] & 255) << 8, core::sync::atomic::Ordering::Release);
+            Ok(SyscallReturn(0))
+        }
+        94 => sys_exit(args[0] as u32, current_process),
         113 => sys_clock_gettime(args[0] as _, args[1] as _, current_process),
         56 => open::sys_openat(args[0] as _, args[1] as _, args[2] as _, args[3] as _, current_process),
         // Network syscalls are provided by the network teammate.

@@ -14,7 +14,7 @@ pub fn sys_exit(exit_code: u32, current_process: &Arc<Process>) -> Result<Syscal
     if current_process.is_zombie() {
         debug!("[pid: {}] has already exited", current_process.pid());
     } else {
-        current_process.exit((exit_code & 0xff) << 8);
+        current_process.exit_group((exit_code & 0xff) << 8);
     }
     Ok(SyscallReturn(0))
 }

@@ -91,64 +91,6 @@ pub fn sys_sched_getaffinity(_pid: i32, len: usize, mask: Vaddr, proc: &Arc<Proc
     Ok(SyscallReturn(bytes.len() as isize))
 }
 
-fn get_u32(proc: &Arc<Process>, addr: Vaddr) -> Result<u32> {
-    let mut b = [0u8; 4];
-    crate::syscall::vfs::copy_from_user(proc, addr, &mut b)?;
-    Ok(u32::from_le_bytes(b))
-}
-
-fn futex_sleep(proc: &Arc<Process>, addr: Vaddr, val: u32, timeout: Option<core::time::Duration>) -> Result<()> {
-    let start = Jiffies::elapsed().as_duration();
-    loop {
-        if get_u32(proc, addr)? != val {
-            return Ok(());
-        }
-        if let Some(limit) = timeout {
-            if Jiffies::elapsed().as_duration().saturating_sub(start) >= limit {
-                return Err(Error::new(Errno::ETIMEDOUT));
-            }
-        }
-        ostd::task::Task::yield_now();
-    }
-}
-
-pub fn sys_futex(
-    addr: Vaddr,
-    op: usize,
-    val: u32,
-    timeout: Vaddr,
-    proc: &Arc<Process>,
-) -> Result<SyscallReturn> {
-    let cmd = op & 0x7f;
-    const FUTEX_WAIT: usize = 0;
-    const FUTEX_WAKE: usize = 1;
-    const FUTEX_WAIT_BITSET: usize = 9;
-    const FUTEX_WAKE_BITSET: usize = 10;
-    match cmd {
-        FUTEX_WAIT | FUTEX_WAIT_BITSET => {
-            if get_u32(proc, addr)? != val {
-                return Err(Error::new(Errno::EAGAIN));
-            }
-            let deadline = if timeout != 0 {
-                let mut data = [0u8; 16];
-                crate::syscall::vfs::copy_from_user(proc, timeout, &mut data)?;
-                let sec = i64::from_le_bytes(data[..8].try_into().unwrap());
-                let nsec = i64::from_le_bytes(data[8..].try_into().unwrap());
-                if sec < 0 || nsec < 0 || nsec >= 1_000_000_000 {
-                    return Err(Error::new(Errno::EINVAL));
-                }
-                Some(core::time::Duration::new(sec as u64, nsec as u32))
-            } else {
-                None
-            };
-            futex_sleep(proc, addr, val, deadline)?;
-            Ok(SyscallReturn(0))
-        }
-        FUTEX_WAKE | FUTEX_WAKE_BITSET => Ok(SyscallReturn(1)),
-        _ => Err(Error::new(Errno::ENOSYS)),
-    }
-}
-
 pub fn sys_getrlimit(resource: i32, rlim_ptr: Vaddr, proc: &Arc<Process>) -> Result<SyscallReturn> {
     if !(0..=15).contains(&resource) || rlim_ptr == 0 {
         return Err(Error::new(Errno::EINVAL));
@@ -174,7 +116,7 @@ fn read_timespec(proc: &Arc<Process>, addr: Vaddr) -> Result<(i64, i64)> {
     ))
 }
 
-fn sleep_duration(proc: &Arc<Process>, req: Vaddr) -> Result<core::time::Duration> {
+pub(super) fn sleep_duration(proc: &Arc<Process>, req: Vaddr) -> Result<core::time::Duration> {
     let (sec, nsec) = read_timespec(proc, req)?;
     if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
         return Err(Error::new(Errno::EINVAL));
@@ -224,8 +166,4 @@ pub fn sys_noop() -> Result<SyscallReturn> {
 
 pub fn sys_enosys() -> Result<SyscallReturn> {
     Err(Error::new(Errno::ENOSYS))
-}
-
-pub fn sys_set_tid_address() -> Result<SyscallReturn> {
-    Ok(SyscallReturn(crate::process::current_process().pid() as isize))
 }

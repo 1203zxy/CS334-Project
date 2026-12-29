@@ -26,6 +26,7 @@ fn start() {
     ostd::log::set_max_level(ostd::log::LevelFilter::Warning);
     assert!((1..=2).contains(&num_cpus()), "probe supports 1 or 2 CPUs");
     scheduler::init();
+    register_callback_on_cpu(crate::syscall::futex::tick);
     ostd::mm::fault::inject_user_page_fault_handler(|_| Err(()));
     let space = Arc::new(VmSpace::new());
     user::map_tlb_page(&space, 0x34);
