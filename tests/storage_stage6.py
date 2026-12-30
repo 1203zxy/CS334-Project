@@ -32,8 +32,9 @@ def main(kernel=KERNEL):
     out = Path(tempfile.mkdtemp(prefix="storage-stage6-", dir=results))
     print(out, flush=True)
     binary = out / "storage-stage6"
-    subprocess.run(["riscv64-linux-gnu-gcc", "-static", "-O2", "-Wall", "-Werror",
-                    "tests/user/storage-stage6.c", "-o", binary], cwd=ROOT, check=True)
+    subprocess.run(["riscv64-linux-gnu-gcc", "-static", "-pthread", "-O2", "-Wall", "-Werror",
+                    "tests/user/storage-stage6.c", "tests/user/storage-coordination.c",
+                    "-o", binary], cwd=ROOT, check=True)
     token = secrets.token_hex(16)
     # Match the assistant's directory layout and ownership. No model replies are simulated.
     seed = out / "seed"
@@ -56,7 +57,8 @@ def main(kernel=KERNEL):
     shell = load_resource(ROOT / "resources", "bin/busybox")
     if shell != (ROOT / "resources/agent/sh").read_bytes():
         raise SystemExit("Unexpected shell binary")
-    for step, uid, gid in [("write", 1000, 1000), ("group", 1001, 1000),
+    for step, uid, gid in [("write", 1000, 1000), ("coordination", 1000, 1000),
+                           ("group", 1001, 1000),
                            ("other", 1002, 1002), ("read", 1000, 1000)]:
         nonce = secrets.token_hex(16)
         request = out / f"{step}.request"

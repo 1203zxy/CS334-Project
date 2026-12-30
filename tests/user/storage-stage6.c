@@ -194,8 +194,15 @@ static int update_paths(void) {
     return 0;
 }
 
+int storage_coordination(const char *dir);
+
 int main(int argc, char **argv) {
     CHECK(argc == 3);
+    if (!strcmp(argv[1], "coordination")) {
+        CHECK(getuid() == 1000 && getgid() == 1000);
+        CHECK(!storage_coordination("/ram") && !storage_coordination("/disk/tests"));
+        return 0;
+    }
     if (!strcmp(argv[1], "group") || !strcmp(argv[1], "other")) {
         int group = !strcmp(argv[1], "group");
         CHECK(getuid() == (group ? 1001u : 1002u) && getgid() == (group ? 1000u : 1002u));
