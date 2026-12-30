@@ -114,20 +114,29 @@ impl FileLike for PipeWriter {
                 continue;
             }
             let count = source.remain().min(available);
-            if state.bytes.is_empty() {
+            let was_empty = state.bytes.is_empty();
+            let mut copied = 0;
+            while copied < count {
+                let byte = match source.read_val::<u8>() {
+                    Ok(byte) => byte,
+                    Err(_) if copied == 0 && total == 0 => {
+                        return Err(Error::new(Errno::EFAULT));
+                    }
+                    Err(_) => break,
+                };
+                state.bytes.push_back(byte);
+                copied += 1;
+            }
+            if was_empty && copied != 0 {
                 state.edges[0] = state.edges[0].wrapping_add(1);
             }
-            for _ in 0..count {
-                state.bytes.push_back(
-                    source
-                        .read_val::<u8>()
-                        .map_err(|_| Error::new(Errno::EFAULT))?,
-                );
-            }
-            total += count;
+            total += copied;
             drop(state);
             self.0.readable.wake_all();
             super::events::notify();
+            if copied < count {
+                break;
+            }
         }
         Ok(total)
     }
@@ -183,16 +192,22 @@ impl FileLike for PipeReader {
                     .vm_space()
                     .activate();
                 let count = output.avail().min(state.bytes.len());
-                if state.bytes.len() == 65536 && count != 0 {
-                    state.edges[1] = state.edges[1].wrapping_add(1);
-                }
-                for _ in 0..count {
-                    if output.write_val(state.bytes.front().unwrap()).is_err() {
-                        return Some(Err(Error::new(Errno::EFAULT)));
+                let mut copied = 0;
+                while copied < count {
+                    let byte = *state.bytes.front().unwrap();
+                    if output.write_val(&byte).is_err() {
+                        if copied == 0 {
+                            return Some(Err(Error::new(Errno::EFAULT)));
+                        }
+                        break;
                     }
                     state.bytes.pop_front();
+                    copied += 1;
                 }
-                Some(Ok(count))
+                if state.bytes.len() + copied == 65536 && copied != 0 {
+                    state.edges[1] = state.edges[1].wrapping_add(1);
+                }
+                Some(Ok(copied))
             })
             .inspect(|_| {
                 self.0.writable.wake_all();

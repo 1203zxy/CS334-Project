@@ -5,10 +5,7 @@ use crate::{
     process::current_process,
 };
 use alloc::{collections::VecDeque, sync::Arc, vec, vec::Vec};
-use core::{
-    sync::atomic::{AtomicU32, Ordering},
-    time::Duration,
-};
+use core::sync::atomic::{AtomicU32, Ordering};
 use ostd::{
     mm::{FallibleVmRead, FallibleVmWrite, VmReader, VmWriter},
     sync::Mutex,
@@ -46,8 +43,16 @@ impl LocalSocket {
         nowait: bool,
         mut op: impl FnMut(&mut Queue, &mut Queue) -> Result<Option<usize>>,
     ) -> Result<usize> {
-        let timeout = (nowait || self.access_flags() & NONBLOCK != 0).then_some(Duration::ZERO);
-        let result = events::wait(&current_process(), timeout, || {
+        if nowait || self.access_flags() & NONBLOCK != 0 {
+            let mut queues = self.queues.lock();
+            let [a, b] = &mut *queues;
+            let result = if self.side == 0 { op(a, b) } else { op(b, a) }?;
+            let result = result.ok_or(Error::new(Errno::EAGAIN))?;
+            drop(queues);
+            events::notify();
+            return Ok(result);
+        }
+        let result = events::wait(&current_process(), None, || {
             let mut queues = self.queues.lock();
             let [a, b] = &mut *queues;
             if self.side == 0 { op(a, b) } else { op(b, a) }

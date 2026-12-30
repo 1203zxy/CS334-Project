@@ -76,7 +76,10 @@ pub fn dispatch(n: usize, args: [usize; 6], proc: &Arc<Process>) -> Result<Sysca
             return Err(Error::new(Errno::EAFNOSUPPORT));
         }
         let kind = b & !(NONBLOCK | CLOEXEC);
-        if !matches!(kind, STREAM | SEQPACKET) || c != 0 {
+        if !matches!(kind, STREAM | SEQPACKET) {
+            return Err(Error::new(Errno::EINVAL));
+        }
+        if c != 0 {
             return Err(Error::new(Errno::EPROTONOSUPPORT));
         }
         let [left, right] =
@@ -92,7 +95,7 @@ pub fn dispatch(n: usize, args: [usize; 6], proc: &Arc<Process>) -> Result<Sysca
             return Err(Error::new(Errno::EAFNOSUPPORT));
         }
         if b & !(NONBLOCK | CLOEXEC) != STREAM {
-            return Err(Error::new(Errno::ESOCKTNOSUPPORT));
+            return Err(Error::new(Errno::EINVAL));
         }
         if !matches!(c, 0 | 6) {
             return Err(Error::new(Errno::EPROTONOSUPPORT));
@@ -117,6 +120,8 @@ pub fn dispatch(n: usize, args: [usize; 6], proc: &Arc<Process>) -> Result<Sysca
             207 if d & !(DONTWAIT | PEEK) == 0 => {
                 local.receive(vm.writer(b, c).map_err(fault)?, nowait, d & PEEK != 0)?
             }
+            210 if b > 2 => return Err(Error::new(Errno::EINVAL)),
+            210 => return Err(Error::new(Errno::EOPNOTSUPP)),
             _ => return Err(Error::new(Errno::EOPNOTSUPP)),
         };
         return Ok(SyscallReturn(count as isize));
