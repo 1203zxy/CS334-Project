@@ -1,17 +1,30 @@
 # B、C 交叉安全与健壮性问题记录
 
-本轮只做问题发现和记录，不修改实现。基线为 `c-security` 分支提交 `8b025a3`，该分支基于 `main` 的 `c01fe54`。现有 37/37 兼容测试、threads、events、IPC 和四个应用仍然通过，下面四项是现有用例未覆盖的 B、C 接口交互问题。
+**BC-1 至 BC-4 已在 `210a88e` 修复，集成回归通过。** C 在 `8b025a3` 上发现问题，`fbf50b3` 保存了原始记录。合入 A 的安全分支后，三人集成版完成以下复验。完整验收范围见[三人交接](三人交接.md)。
 
-## 汇总
+## 修复与复验
 
-| 编号 | 严重程度 | 交叉位置 | 当前影响 |
+| 编号 | 实现 | 复验结果与边界 |
+|---|---|---|
+| BC-1 | 管道和套接字按一次请求分散读取、聚合写入，部分成功时返回已传输字节数。流式写入最多聚合 64 KiB，允许短写。 | 管道和流套接字短读返回已读长度。Unix 顺序包一次写入一条，跨段读取只消费一条，截断后下一条仍可读。 |
+| BC-2 | 管道读写和阻塞记录锁使用 [wait_io](../src/fs/events.rs)。线程组退出时唤醒等待者并复查退出标志。 | 父进程保留管道写端或文件锁时，多线程子进程均正常退出。测试未保证每轮都已进入睡眠，也未单独测满管道写者的退出时序。 |
+| BC-3 | [commit_sendfile](../src/fs/util/mod.rs) 在目标写入后比较源位置，仅在仍等于起点时推进。显式偏移独立更新。 | Linux 与三轮来宾对照均传出 `abcd`，位置为 4，随后可读 `efgh`。并发读取仍可看到相同前缀，已消除本例二次推进造成的跳读。 |
+| BC-4 | 管道、Unix/TCP 套接字和匿名对象提供合成元数据，补齐相关对象的非阻塞控制和可读字节查询。 | 管道两端 inode 一致，Unix 套接字类型、eventfd、epoll、非阻塞切换与可读字节数检查通过。设备号与 inode 号使用项目内标识。 |
+
+[IPC 测试](../tests/ipc-probe.c)经[测试脚本](../tests/ipc_probe.py)在来宾连续通过三轮，原生 Linux 对照通过。[文件系统回归](../src/fs/regression.rs)另含偏移提交检查。BC-3 并发对照使用本机临时探针，独立于仓库回归。
+
+## 修复前的观察
+
+下文保留 C 的原始现象、当时的接口讨论和本地证据路径。`results/` 由 Git 忽略，原始探针和日志仅在持有对应材料的机器上可用。
+
+| 编号 | 严重程度 | 交叉位置 | 修复前影响 |
 |---|---|---|---|
 | BC-1 | 高 | 通用 `readv`/`writev` 与 C 管道、流套接字、`SOCK_SEQPACKET` | 已消费数据后返回错误、消息边界分裂、报文尾数据丢失，阻塞路径可能多等一次或挂起 |
 | BC-2 | 高 | C 线程组退出与 B 管道/文件锁等待队列 | 阻塞线程不会被进程组退出唤醒，进程无法完成退出并长时间占用资源 |
 | BC-3 | 中 | B 共享文件偏移与 C `sendfile` 阻塞套接字写入 | 并发读同一打开文件时重复发送数据，随后跳过未读字节 |
 | BC-4 | 中 | B 描述符元数据和通用 ioctl 与 C 创建的描述符 | `fstat`、Unix 套接字 `FIONBIO` 与 Linux 不一致，依赖描述符类型的库可能误判或失败 |
 
-## BC-1：向量 I/O 没有保持 C 管道和套接字语义
+### BC-1：向量 I/O 没有保持 C 管道和套接字语义
 
 参与代码：
 
@@ -39,7 +52,7 @@ packet readv n=-1 errno=11 a=5758 b=0000 remain=-1
 
 其中管道和非阻塞流套接字已经写入首字节到用户缓冲区，调用却返回 `EAGAIN`。`SOCK_SEQPACKET` 写入两个 iovec 被拆为两个报文，读取一个四字节报文时只得到前两字节 `WX`，后两字节 `YZ` 丢失并返回 `EAGAIN`。
 
-需要 B、C 对接：
+当时的对接建议
 
 1. 决定向量 I/O 在 `FileLike` 层提供 gather/scatter 接口，还是由公共系统调用层按文件类型聚合。
 2. 明确部分成功后遇到 `EAGAIN`/`EFAULT` 的返回值，必须保留已成功字节数。
@@ -47,10 +60,10 @@ packet readv n=-1 errno=11 a=5758 b=0000 remain=-1
 
 证据与临时探针：
 
-- [vectored-guest.log](../results/bc-cross/vectored-guest.log)
-- [bc-vectored.c](../results/bc-probe-tools/bc-vectored.c)
+- `results/bc-cross/vectored-guest.log`
+- `results/bc-probe-tools/bc-vectored.c`
 
-## BC-2：线程组退出不能取消 B 的原生等待队列
+### BC-2：线程组退出不能取消 B 的原生等待队列
 
 参与代码：
 
@@ -62,7 +75,7 @@ packet readv n=-1 errno=11 a=5758 b=0000 remain=-1
 
 `Locks::apply` 的 `changed.wait_until(try_lock)` 具有同样的生命周期模式。该路径由源码审查确认存在同一缺口，本轮没有构造双进程持锁后线程退出的稳定动态样本。
 
-需要 B、C 对接：
+当时的对接建议
 
 1. 定义进程组退出时的统一取消/唤醒协议，覆盖 futex、管道、记录锁和其他内部等待队列。
 2. B 的等待条件必须检查所属进程的退出状态，或者 C 在 `exit_group` 中能枚举并唤醒这些等待者。
@@ -70,10 +83,10 @@ packet readv n=-1 errno=11 a=5758 b=0000 remain=-1
 
 证据与临时探针：
 
-- [exit-pipe-guest.log](../results/bc-cross/exit-pipe-guest.log)
-- [bc-exit-pipe.c](../results/bc-probe-tools/bc-exit-pipe.c)
+- `results/bc-cross/exit-pipe-guest.log`
+- `results/bc-probe-tools/bc-exit-pipe.c`
 
-## BC-3：`sendfile` 在阻塞写期间丢失共享文件偏移所有权
+### BC-3：`sendfile` 在阻塞写期间丢失共享文件偏移所有权
 
 参与代码：
 
@@ -94,7 +107,7 @@ main=4:ABCD send=4 errno=0 pos=8
 
 两边都观察到普通 `read` 与 `sendfile` 读到了同一段 `ABCD`。项目内核随后按“当前偏移 + 已发送字节”把偏移推进到 8，导致文件中的 `EFGH` 从未被任何一路读取就跳过。Linux 在该并发顺序下保持位置为 4。该问题属于静默数据重复与跳过。
 
-需要 B、C 对接：
+当时的对接建议
 
 1. 由 B 提供原子的文件位置预留/提交或比较更新接口，避免 C 在阻塞后按相对当前值 `seek`。
 2. 确定 `sendfile` 阻塞期间其他线程执行 `read`、`write`、`lseek`、`sendfile` 的线性化语义。
@@ -102,10 +115,10 @@ main=4:ABCD send=4 errno=0 pos=8
 
 证据与临时探针：
 
-- [sendfile-race-guest.log](../results/bc-cross/sendfile-race-guest.log)
-- [bc-sendfile-race.c](../results/bc-probe-tools/bc-sendfile-race.c)
+- `results/bc-cross/sendfile-race-guest.log`
+- `results/bc-probe-tools/bc-sendfile-race.c`
 
-## BC-4：描述符元数据与 ioctl 没有覆盖 C 的文件对象
+### BC-4：描述符元数据与 ioctl 没有覆盖 C 的文件对象
 
 参与代码：
 
@@ -133,7 +146,7 @@ unix FIONBIO=-1 errno=25 GETFL=2
 
 项目内核对所有 C 描述符的 `fstat` 返回 `EINVAL`，对 `LocalSocket` 的 `FIONBIO` 返回 `ENOTTY` 且非阻塞状态未改变。Linux 能正确返回套接字、管道和匿名描述符类型，并允许 Unix 套接字设置 `FIONBIO`。这类失败不会直接造成内核内存破坏，但会使依赖 `fstat` 判断描述符类型的程序、复制/日志逻辑或事件循环初始化失败。
 
-需要 B、C 对接：
+当时的对接建议
 
 1. 为 `FileLike` 增加可由 B 文件表统一读取的类型元数据，至少区分常规文件、目录、管道、Unix 套接字、TCP 套接字、eventfd 和 epoll。
 2. 把 `FIONBIO`、`FIONREAD` 等操作下沉到文件对象能力接口，避免公共 syscall 只识别 TCP `Socket`。
@@ -141,16 +154,5 @@ unix FIONBIO=-1 errno=25 GETFL=2
 
 证据与临时探针：
 
-- [fd-guest.log](../results/bc-cross/fd-guest.log)
-- [bc-fd.c](../results/bc-probe-tools/bc-fd.c)
-
-## 对接结论
-
-这四项都需要修改 B 与 C 的公共接口边界，任何一方单独打补丁都容易再次破坏另一方的锁序或状态语义。建议按以下顺序共同处理：
-
-1. 先处理 BC-2，消除进程退出时的永久阻塞和资源无法回收。
-2. 再处理 BC-1，统一向量 I/O 的 gather/scatter、短读和错误保留规则。
-3. 随后处理 BC-3，明确 B 文件位置事务与 C 阻塞写的交互。
-4. 最后补齐 BC-4 的描述符类型和 ioctl 能力，避免库层兼容问题。
-
-以上四个问题本轮均未修复，也未修改 A、B 或 C 的实现代码。
+- `results/bc-cross/fd-guest.log`
+- `results/bc-probe-tools/bc-fd.c`
