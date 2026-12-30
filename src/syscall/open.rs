@@ -18,6 +18,7 @@ bitflags::bitflags! {
         const O_APPEND = crate::fs::util::O_APPEND;
         const O_NONBLOCK = crate::fs::util::O_NONBLOCK;
         const O_DIRECTORY = 1 << 16;
+        const O_NOFOLLOW = 1 << 17;
         const O_CLOEXEC = 1 << 19;
     }
 }
@@ -54,24 +55,19 @@ pub fn sys_openat(
     if table.len() >= crate::fs::file_table::MAX_FDS {
         return Err(Error::new(Errno::EMFILE));
     }
-    let (node, created) = match path.lookup(root.clone()) {
-        Ok(_) if create && flags.contains(OpenFlags::O_EXCL) => {
-            return Err(Error::new(Errno::EEXIST));
-        }
-        Ok(node) => (node, false),
-        Err(e) if create && e.code == Errno::ENOENT => {
-            if path.trailing_slash() {
-                return Err(Error::new(Errno::EISDIR));
-            }
-            let (parent, name) = path.parent(root)?;
-            current_process.fs.cred.check(parent.as_ref(), 3)?;
-            (
-                parent.create_with(name, InodeType::File, current_process.fs.permissions(mode))?,
-                true,
-            )
-        }
-        Err(e) => return Err(e),
-    };
+    let exclusive = create && flags.contains(OpenFlags::O_EXCL);
+    let follow = !exclusive && !flags.contains(OpenFlags::O_NOFOLLOW);
+    let (node, created) = path.lookup_or_create(
+        root,
+        follow,
+        create.then(|| current_process.fs.permissions(mode)),
+    )?;
+    if exclusive && !created {
+        return Err(Error::new(Errno::EEXIST));
+    }
+    if node.typ() == InodeType::SymbolLink {
+        return Err(Error::new(Errno::ELOOP));
+    }
     if !created {
         let want = if access == 1 { 0 } else { 4 } | if writable || truncate { 2 } else { 0 };
         current_process.fs.cred.check(node.as_ref(), want)?;

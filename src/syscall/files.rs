@@ -20,8 +20,12 @@ fn inode(p: &Process, fd: usize) -> Result<Arc<dyn Inode>> {
     file(p, fd)?.as_inode().ok_or(Error::new(Errno::EINVAL))
 }
 fn lookup(p: &Process, dir: usize, name: usize) -> Result<Arc<dyn Inode>> {
+    lookup_at(p, dir, name, 0)
+}
+const AT_SYMLINK_NOFOLLOW: usize = 0x100;
+fn lookup_at(p: &Process, dir: usize, name: usize, flags: usize) -> Result<Arc<dyn Inode>> {
     let (root, path) = resolve(p, dir, name)?;
-    path.lookup(root)
+    path.lookup_final(root, flags & AT_SYMLINK_NOFOLLOW == 0)
 }
 fn copyout(p: &Process, addr: usize, bytes: &[u8]) -> Result<()> {
     let space = p.memory_space();
@@ -262,7 +266,8 @@ pub(super) fn dispatch(n: usize, args: [usize; 6], p: &Process) -> Result<Syscal
             if c & !7 != 0 || (n == 439 && d & !0x300 != 0) {
                 return Err(invalid());
             }
-            cred.check(lookup(p, a, b)?.as_ref(), c as u32)?;
+            let flags = if n == 439 { d } else { 0 };
+            cred.check(lookup_at(p, a, b, flags)?.as_ref(), c as u32)?;
             0
         }
         49 | 50 => {
@@ -293,7 +298,7 @@ pub(super) fn dispatch(n: usize, args: [usize; 6], p: &Process) -> Result<Syscal
             if size <= 0 {
                 return Err(invalid());
             }
-            let node = lookup(p, a, b)?;
+            let node = lookup_at(p, a, b, AT_SYMLINK_NOFOLLOW)?;
             if node.typ() != InodeType::SymbolLink {
                 return Err(invalid());
             }
@@ -314,7 +319,7 @@ pub(super) fn dispatch(n: usize, args: [usize; 6], p: &Process) -> Result<Syscal
                 {
                     inode(p, a)?
                 } else {
-                    lookup(p, a, b)?
+                    lookup_at(p, a, b, d)?
                 };
                 stat(p, node, c)?
             }

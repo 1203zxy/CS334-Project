@@ -134,8 +134,75 @@ static int security(const char *dir) {
     return 0;
 }
 
+static int permissions(void) {
+    struct stat st;
+    CHECK(!stat("team", &st) && st.st_uid == 1000 && st.st_gid == 1000);
+    CHECK((st.st_mode & 0777) == 0640);
+    if (getuid() == 1000) {
+        CHECK(!access("team", R_OK|W_OK) && !verify("public", "sample"));
+    } else {
+        CHECK(open("team", O_WRONLY) == -1 && errno == EACCES);
+        CHECK(chmod("team", 0600) == -1 && errno == EPERM);
+        if (getgid() == 1000) {
+            CHECK(open("public", O_RDONLY) == -1 && errno == EACCES);
+        } else {
+            CHECK(!verify("public", "sample"));
+            CHECK(open("team", O_RDONLY) == -1 && errno == EACCES);
+            CHECK(open("team-link", O_RDONLY) == -1 && errno == EACCES);
+            CHECK(open("dir-link/item", O_RDONLY) == -1 && errno == EACCES);
+            return 0;
+        }
+    }
+    CHECK(!verify("team", "sample") && !verify("team-link", "sample"));
+    CHECK(!verify("dir-link/item", "sample"));
+    return 0;
+}
+
+static int paths(void) {
+    struct stat file, link;
+    CHECK(!stat("team", &file) && !stat("team-link", &link));
+    CHECK(S_ISREG(link.st_mode) && link.st_ino == file.st_ino);
+    CHECK(!lstat("team-link", &link) && S_ISLNK(link.st_mode));
+    CHECK(!faccessat(AT_FDCWD, "new-link", F_OK, AT_SYMLINK_NOFOLLOW));
+    CHECK(access("new-link", F_OK) == -1 && errno == ENOENT);
+    CHECK(!verify("chain", "sample") && !verify("absolute", "sample"));
+    CHECK(!verify("dir-link//./../team", "sample"));
+    CHECK(open("team-link/", O_RDONLY) == -1 && errno == ENOTDIR);
+    CHECK(open("team-link", O_RDONLY|O_NOFOLLOW) == -1 && errno == ELOOP);
+    CHECK(open("cycle", O_RDONLY) == -1 && errno == ELOOP);
+    int dir = open("dir-link/", O_DIRECTORY|O_RDONLY);
+    CHECK(dir >= 0);
+    char buf[8];
+    CHECK(readlinkat(dir, "up", buf, sizeof buf) == 7 && !memcmp(buf, "../team", 7));
+    int fd = openat(dir, "up", O_RDONLY);
+    CHECK(fd >= 0 && read(fd, buf, 6) == 6 && !memcmp(buf, "sample", 6));
+    CHECK(!close(fd) && !close(dir));
+    return 0;
+}
+
+static int update_paths(void) {
+    struct stat link;
+    CHECK(!rename("dir-link/alias", "dir-link/renamed"));
+    CHECK(!lstat("catalog/renamed", &link) && S_ISLNK(link.st_mode));
+    CHECK(!unlink("dir-link/renamed") && !verify("catalog/item", "sample"));
+    CHECK(open("new-link", O_CREAT|O_EXCL|O_WRONLY, 0600) == -1 && errno == EEXIST);
+    int fd = open("new-link", O_CREAT|O_WRONLY, 0600);
+    CHECK(fd >= 0 && write(fd, "new", 3) == 3 && !close(fd));
+    CHECK(!verify("catalog/new", "new") && !unlink("dir-link/new"));
+    CHECK(!lstat("new-link", &link) && S_ISLNK(link.st_mode));
+    CHECK(stat("new-link", &link) == -1 && errno == ENOENT);
+    return 0;
+}
+
 int main(int argc, char **argv) {
-    CHECK(argc == 3 && getuid() == 1000 && getgid() == 1000);
+    CHECK(argc == 3);
+    if (!strcmp(argv[1], "group") || !strcmp(argv[1], "other")) {
+        int group = !strcmp(argv[1], "group");
+        CHECK(getuid() == (group ? 1001u : 1002u) && getgid() == (group ? 1000u : 1002u));
+        return permissions();
+    }
+    CHECK(getuid() == 1000 && getgid() == 1000);
+    CHECK(!paths() && !permissions());
     const char *token = argv[2], *session = "/disk/course/session.jsonl";
     char seed[64], result[64], child[64], command[160], records[256];
     snprintf(seed, sizeof seed, "seed:%s\n", token);
@@ -149,6 +216,7 @@ int main(int argc, char **argv) {
     CHECK(readlinkat(AT_FDCWD, "seed-link", link, sizeof link) == 8);
     CHECK(!memcmp(link, "seed.txt#", 9));
     if (!strcmp(argv[1], "write")) {
+        CHECK(!update_paths());
         CHECK(!security("/ram") && !security("/disk/tests"));
         int fd = open("result.txt", O_CREAT|O_EXCL|O_WRONLY, 0600);
         CHECK(fd >= 0 && write(fd, result, strlen(result)) == strlen(result));

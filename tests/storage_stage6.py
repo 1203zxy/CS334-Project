@@ -9,6 +9,23 @@ from course_session import load_resource, package
 from runtime import run
 
 
+def seed_paths(tests, absolute):
+    tests.chmod(0o755)
+    catalog = tests / "catalog"
+    catalog.mkdir()
+    catalog.chmod(0o750)
+    for path, mode in [(tests / "team", 0o640), (tests / "public", 0o604),
+                       (catalog / "item", 0o644)]:
+        path.write_bytes(b"sample")
+        path.chmod(mode)
+    for name, target in {"seed-link": "seed.txt", "team-link": "team",
+                         "dir-link": "catalog", "catalog/up": "../team",
+                         "chain": "dir-link/up", "absolute": absolute,
+                         "new-link": "catalog/new", "cycle": "cycle",
+                         "catalog/alias": "item"}.items():
+        (tests / name).symlink_to(target)
+
+
 def main(kernel=KERNEL):
     results = ROOT / "results"
     results.mkdir(exist_ok=True)
@@ -26,7 +43,7 @@ def main(kernel=KERNEL):
                 "tests/child.txt": f"child:{token}\n",
                 "course/session.jsonl": '{"fixture":"' + token + '"}\n{"step":2}\n'}
     (seed / "tests/seed.txt").write_text(expected["tests/seed.txt"])
-    (seed / "tests/seed-link").symlink_to("seed.txt")
+    seed_paths(seed / "tests", "/disk/tests/team")
     disk = out / "volume.raw"
     with disk.open("xb") as stream:
         stream.truncate(32 * 1024**2)
@@ -39,13 +56,14 @@ def main(kernel=KERNEL):
     shell = load_resource(ROOT / "resources", "bin/busybox")
     if shell != (ROOT / "resources/agent/sh").read_bytes():
         raise SystemExit("Unexpected shell binary")
-    for step in ("write", "read"):
+    for step, uid, gid in [("write", 1000, 1000), ("group", 1001, 1000),
+                           ("other", 1002, 1002), ("read", 1000, 1000)]:
         nonce = secrets.token_hex(16)
         request = out / f"{step}.request"
         package(request, {"case": b"storage-stage6", "program": binary.read_bytes(),
                           "program_path": b"/bin/storage-stage6", "cwd": b"/disk/tests",
                           "argv": b"storage-stage6\0" + step.encode() + b"\0" + token.encode(),
-                          "uid": b"1000", "gid": b"1000", "file:/bin/sh": shell,
+                          "uid": str(uid).encode(), "gid": str(gid).encode(), "file:/bin/sh": shell,
                           "file:/bin/cat": shell, "env": b"PATH=/bin:/usr/bin\0PWD=/disk/tests"})
         command = qemu_base(2) + ["-kernel", str(kernel), "-initrd", str(request),
                                   "-append", f"course_nonce={nonce}",

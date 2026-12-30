@@ -88,7 +88,10 @@ impl FileLike for FileInode {
     }
 }
 
-use super::access::Credentials;
+use super::access::{Credentials, Permissions};
+
+const MAX_SYMLINKS: usize = 40;
+
 pub struct PathString(String, Credentials);
 impl PathString {
     pub fn new(path: String) -> Self {
@@ -100,43 +103,103 @@ impl PathString {
     pub fn trailing_slash(&self) -> bool {
         self.0.ends_with('/')
     }
-    fn validate(&self) -> Result<()> {
-        if self.0.is_empty() {
+    fn validate(path: &str) -> Result<()> {
+        if path.is_empty() {
             return Err(Error::new(Errno::ENOENT));
         }
-        if self.0.len() >= 4096 || self.0.split('/').any(|s| s.len() > 255) {
+        if path.len() >= 4096 || path.split('/').any(|s| s.len() > 255) {
             return Err(Error::new(Errno::ENAMETOOLONG));
         }
         Ok(())
     }
-    fn walk(&self, mut node: Arc<dyn Inode>, path: &str) -> Result<Arc<dyn Inode>> {
-        for name in path.split('/').filter(|s| !s.is_empty()) {
+    // Only the final component may be created. Keep the unresolved suffix
+    // when following a link, including a trailing slash requiring a directory.
+    fn walk(
+        &self,
+        mut node: Arc<dyn Inode>,
+        path: &str,
+        follow_final: bool,
+        create: Option<Permissions>,
+    ) -> Result<(Arc<dyn Inode>, bool)> {
+        let mut rest = path;
+        let mut expanded;
+        let mut links = 0;
+        while !rest.is_empty() {
             if node.typ() != InodeType::Directory {
                 return Err(Error::new(Errno::ENOTDIR));
             }
-            self.1.check(node.as_ref(), 1)?;
-            if name != "." {
-                node = node.lookup(name)?;
+            rest = rest.trim_start_matches('/');
+            if rest.is_empty() {
+                break;
             }
+            let (name, suffix) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+            self.1.check(node.as_ref(), 1)?;
+            rest = suffix;
+            if name == "." {
+                continue;
+            }
+            let next = match node.lookup(name) {
+                Ok(next) => next,
+                Err(e) if e.code == Errno::ENOENT && suffix.trim_start_matches('/').is_empty() => {
+                    let Some(perm) = create else { return Err(e) };
+                    if !suffix.is_empty() {
+                        return Err(Error::new(Errno::EISDIR));
+                    }
+                    self.1.check(node.as_ref(), 3)?;
+                    return Ok((node.create_with(name, InodeType::File, perm)?, true));
+                }
+                Err(e) => return Err(e),
+            };
+            if next.typ() != InodeType::SymbolLink || (!follow_final && suffix.is_empty()) {
+                node = next;
+                continue;
+            }
+            if links == MAX_SYMLINKS {
+                return Err(Error::new(Errno::ELOOP));
+            }
+            links += 1;
+            let mut target = next.read_link()?;
+            if target.is_empty() {
+                return Err(Error::new(Errno::ENOENT));
+            }
+            // Relative links start at their containing directory, not the cwd.
+            if target.starts_with('/') {
+                node = super::ROOT
+                    .get()
+                    .ok_or(Error::new(Errno::ENODEV))?
+                    .root_inode();
+            }
+            target.push_str(suffix);
+            Self::validate(&target)?;
+            expanded = target;
+            rest = &expanded;
         }
-        Ok(node)
+        Ok((node, false))
     }
     pub fn lookup(&self, start: Arc<dyn Inode>) -> Result<Arc<dyn Inode>> {
-        self.validate()?;
-        let node = self.walk(start, &self.0)?;
-        if self.0.ends_with('/') && node.typ() != InodeType::Directory {
-            return Err(Error::new(Errno::ENOTDIR));
-        }
-        Ok(node)
+        self.lookup_final(start, true)
+    }
+    pub fn lookup_final(&self, start: Arc<dyn Inode>, follow: bool) -> Result<Arc<dyn Inode>> {
+        self.lookup_or_create(start, follow, None)
+            .map(|(node, _)| node)
+    }
+    pub fn lookup_or_create(
+        &self,
+        start: Arc<dyn Inode>,
+        follow: bool,
+        create: Option<Permissions>,
+    ) -> Result<(Arc<dyn Inode>, bool)> {
+        Self::validate(&self.0)?;
+        self.walk(start, &self.0, follow, create)
     }
     pub fn parent(&self, start: Arc<dyn Inode>) -> Result<(Arc<dyn Inode>, &str)> {
-        self.validate()?;
+        Self::validate(&self.0)?;
         let path = self.0.trim_end_matches('/');
         let (prefix, name) = path.rsplit_once('/').unwrap_or(("", path));
         if name.is_empty() {
             return Err(Error::new(Errno::EBUSY));
         }
-        let parent = self.walk(start, prefix)?;
+        let (parent, _) = self.walk(start, prefix, true, None)?;
         if parent.typ() != InodeType::Directory {
             return Err(Error::new(Errno::ENOTDIR));
         }
