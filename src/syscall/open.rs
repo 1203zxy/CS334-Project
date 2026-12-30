@@ -15,7 +15,8 @@ bitflags::bitflags! {
         const O_CREAT = 1 << 6;
         const O_EXCL = 1 << 7;
         const O_TRUNC = 1 << 9;
-        const O_APPEND = 1 << 10;
+        const O_APPEND = crate::fs::util::O_APPEND;
+        const O_NONBLOCK = crate::fs::util::O_NONBLOCK;
         const O_DIRECTORY = 1 << 16;
         const O_CLOEXEC = 1 << 19;
     }
@@ -84,12 +85,7 @@ pub fn sys_openat(
     if truncate {
         node.truncate(0)?;
     }
-    let file = crate::fs::util::FileInode::open(
-        node,
-        access != 1,
-        writable,
-        flags.contains(OpenFlags::O_APPEND),
-    );
+    let file = crate::fs::util::FileInode::open(node, access != 1, writable, flags.bits());
     let mut entry = FileEntry::new(Arc::new(file));
     entry.cloexec = flags.contains(OpenFlags::O_CLOEXEC);
     let fd = table.insert(entry)?;

@@ -45,8 +45,51 @@ static int lock_check(int fd, int released) {
     return 0;
 }
 
+// Status flags and offset belong to the open file. FD_CLOEXEC belongs to a slot.
+static int shared_file(void) {
+    const int mask = O_ACCMODE | O_APPEND | O_NONBLOCK;
+    int fd = open("shared", O_CREAT|O_EXCL|O_RDWR|O_NONBLOCK, 0600);
+    CHECK(fd >= 0 && write(fd, "abc", 3) == 3 && lseek(fd, 0, SEEK_SET) == 0);
+    int alias = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+    int separate = open("shared", O_RDONLY);
+    CHECK(alias >= 0 && separate >= 0);
+    CHECK(fcntl(alias, F_GETFD) == FD_CLOEXEC && fcntl(fd, F_GETFD) == 0);
+    CHECK((fcntl(alias, F_GETFL) & mask) == (O_RDWR|O_NONBLOCK));
+    struct flock lock = {.l_type=F_WRLCK, .l_whence=SEEK_SET};
+    CHECK(!fcntl(fd, F_SETLK, &lock));
+    lock.l_type = F_RDLCK;
+    CHECK(!fcntl(fd, F_SETLK, &lock));
+    pid_t owner = getpid(), pid = fork();
+    CHECK(pid >= 0);
+    if (!pid) {
+        CHECK(!fcntl(alias, F_SETFL, O_APPEND));
+        CHECK(write(fd, "d", 1) == 1);
+        lock.l_type = F_WRLCK;
+        CHECK(!fcntl(fd, F_GETLK, &lock) && lock.l_type == F_RDLCK && lock.l_pid == owner);
+        // Both processes can now hold a read lock over the same range.
+        CHECK(!fcntl(fd, F_SETLK, &lock));
+        _exit(0); // The parent's descriptors stay open after the lock owner exits.
+    }
+    int status;
+    CHECK(waitpid(pid, &status, 0) == pid && status == 0);
+    lock.l_type = F_WRLCK;
+    CHECK(!fcntl(fd, F_GETLK, &lock) && lock.l_type == F_UNLCK);
+    CHECK((fcntl(fd, F_GETFL) & mask) == (O_RDWR|O_APPEND));
+    CHECK(lseek(alias, 0, SEEK_CUR) == 4);
+    CHECK((fcntl(separate, F_GETFL) & mask) == O_RDONLY);
+    CHECK(lseek(separate, 0, SEEK_CUR) == 0);
+    CHECK(!fcntl(fd, F_SETFL, 0) && lseek(fd, 0, SEEK_SET) == 0);
+    CHECK(fcntl(alias, F_GETFD) == FD_CLOEXEC && fcntl(fd, F_GETFD) == 0);
+    CHECK(write(alias, "A", 1) == 1);
+    char data[4];
+    CHECK(read(separate, data, 4) == 4 && !memcmp(data, "Abcd", 4));
+    CHECK(!close(alias) && !close(fd) && !close(separate) && !unlink("shared"));
+    return 0;
+}
+
 static int security(const char *dir) {
     CHECK(!chdir(dir));
+    CHECK(!shared_file());
     CHECK(!mkdir("private", 0600));
     CHECK(open("private/hidden", O_CREAT|O_RDWR, 0600) == -1 && errno == EACCES);
     CHECK(!chmod("private", 0700) && !rmdir("private"));

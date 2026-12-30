@@ -163,7 +163,7 @@ pub(super) fn dispatch(n: usize, args: [usize; 6], p: &Process) -> Result<Syscal
                     return Err(Error::new(Errno::EBADF));
                 }
                 let reader = space.vm_space().reader(b, c).map_err(fault)?;
-                if flags & 1024 != 0 {
+                if flags & crate::fs::util::O_APPEND != 0 {
                     node.append(reader)?.0
                 } else {
                     node.write_at(d, reader)?
@@ -434,7 +434,7 @@ fn sendfile(p: &Process, out: usize, input: usize, offset: usize, count: usize) 
     if src.access_flags() & 3 == 1 {
         return Err(Error::new(Errno::EBADF));
     }
-    if dst.access_flags() & 1024 != 0 || Arc::ptr_eq(&src, &dst) {
+    if dst.access_flags() & crate::fs::util::O_APPEND != 0 || Arc::ptr_eq(&src, &dst) {
         return Err(Error::new(Errno::EINVAL));
     }
     let node = src.as_inode().ok_or(Error::new(Errno::EINVAL))?;

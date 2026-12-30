@@ -7,8 +7,39 @@ use super::{
 };
 use InodeType::{Directory, File};
 
+fn check_permissions(root: &Arc<dyn Inode>) -> Result<()> {
+    let owner = Credentials { uid: 1000, gid: 10 };
+    let group = Credentials { uid: 1001, gid: 10 };
+    let other = Credentials { uid: 1002, gid: 20 };
+    let file = root.create_with("perms", File, Permissions { owner, mode: 0o640 })?;
+    owner.check(file.as_ref(), 6)?;
+    group.check(file.as_ref(), 4)?;
+    assert_eq!(
+        group.check(file.as_ref(), 2).unwrap_err().code,
+        Errno::EACCES
+    );
+    assert_eq!(
+        other.check(file.as_ref(), 4).unwrap_err().code,
+        Errno::EACCES
+    );
+
+    // Select exactly one class, even when a less specific class has more rights.
+    file.chmod(0o024)?;
+    assert_eq!(
+        owner.check(file.as_ref(), 2).unwrap_err().code,
+        Errno::EACCES
+    );
+    assert_eq!(
+        group.check(file.as_ref(), 4).unwrap_err().code,
+        Errno::EACCES
+    );
+    other.check(file.as_ref(), 4)?;
+    root.unlink("perms", false)
+}
+
 pub(super) fn run() -> Result<()> {
     let root = RamFS::new().root_inode();
+    check_permissions(&root)?;
     let dir = root.create("dir", Directory)?;
     let sub = dir.create("sub", Directory)?;
     let path = PathString::new("/dir//./sub/../file".into());
@@ -33,7 +64,7 @@ pub(super) fn run() -> Result<()> {
     assert_eq!(sub.entries()?, alloc::vec![("moved".into(), File)]);
     assert!(Arc::ptr_eq(&node, &sub.lookup("moved")?));
     let mut table = FileTable::new();
-    let file = Arc::new(FileInode::open(node.clone(), true, true, false));
+    let file = Arc::new(FileInode::open(node.clone(), true, true, 0));
     let fd = table.insert(FileEntry::new(file.clone()))?;
     assert_eq!(file.write(VmReader::from(&b"abc"[..]).to_fallible())?, 3);
     let alias = table.dup(fd, 0, true)?;
@@ -43,7 +74,7 @@ pub(super) fn run() -> Result<()> {
     let shared = child.get(fd).unwrap().file();
     assert_eq!(shared.seek(-2, 2)?, 1);
     assert_eq!(table.get(alias).unwrap().file().seek(0, 1)?, 1);
-    let independent = FileInode::open(node.clone(), true, false, false);
+    let independent = FileInode::open(node.clone(), true, false, 0);
     assert_eq!(independent.seek(0, 1)?, 0);
     assert_eq!(
         independent
@@ -82,7 +113,7 @@ pub(super) fn run() -> Result<()> {
     node.truncate(1)?;
     file.seek(3, 0)?;
     file.write(VmReader::from(&b"z"[..]).to_fallible())?;
-    let append = FileInode::open(node.clone(), false, true, true);
+    let append = FileInode::open(node.clone(), false, true, util::O_APPEND);
     append.write(VmReader::from(&b"!"[..]).to_fallible())?;
     assert_eq!(node.metadata()?.size, 5);
     assert_eq!(

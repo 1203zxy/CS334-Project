@@ -2,22 +2,28 @@ pub mod sector_ptr;
 use super::{FileLike, Inode, InodeType};
 use crate::error::{Errno, Error, Result};
 use alloc::{string::String, sync::Arc};
+use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+
+pub const O_APPEND: u32 = 1 << 10;
+pub const O_NONBLOCK: u32 = 1 << 11;
+const MUTABLE_FLAGS: u32 = O_APPEND | O_NONBLOCK;
 
 pub struct FileInode {
     inode: Arc<dyn Inode>,
     position: ostd::sync::Mutex<usize>,
     readable: bool,
     writable: bool,
-    append: bool,
+    // Shared by dup/fork. Access mode is immutable and CLOEXEC lives in FileEntry.
+    status: AtomicU32,
 }
 impl FileInode {
-    pub fn open(inode: Arc<dyn Inode>, readable: bool, writable: bool, append: bool) -> Self {
+    pub fn open(inode: Arc<dyn Inode>, readable: bool, writable: bool, flags: u32) -> Self {
         Self {
             inode,
             position: ostd::sync::Mutex::new(0),
             readable,
             writable,
-            append,
+            status: AtomicU32::new(flags & MUTABLE_FLAGS),
         }
     }
 }
@@ -41,7 +47,7 @@ impl FileLike for FileInode {
             return Err(Error::new(Errno::EBADF));
         }
         let mut pos = self.position.lock();
-        if self.append {
+        if self.status.load(Relaxed) & O_APPEND != 0 {
             let (n, end) = self.inode.append(reader)?;
             if n > 0 {
                 *pos = end
@@ -71,7 +77,11 @@ impl FileLike for FileInode {
             (true, true) => 2,
             (false, true) => 1,
             _ => 0,
-        }) | if self.append { 1024 } else { 0 }
+        }) | self.status.load(Relaxed)
+    }
+    fn set_status_flags(&self, flags: u32) -> Result<()> {
+        self.status.store(flags & MUTABLE_FLAGS, Relaxed);
+        Ok(())
     }
     fn as_inode(&self) -> Option<Arc<dyn Inode>> {
         Some(self.inode.clone())

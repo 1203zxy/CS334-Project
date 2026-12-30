@@ -229,7 +229,7 @@ fn run_process(
         None
     };
     if let Some(node) = stdin {
-        let input = fs::util::FileInode::open(node, true, false, false);
+        let input = fs::util::FileInode::open(node, true, false, 0);
         let mut table = process.file_table();
         table.close(0)?;
         table
