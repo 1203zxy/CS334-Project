@@ -82,11 +82,11 @@
   - `apps --case busybox`：passed（`results/apps-e9c7tnap`）。
 - 额外尝试但未完成的官方目标：
   - `devices`：environment_error，块设备部分已执行，但网络验收需要隔离 TAP 且 VM 未配置（`results/devices-xsyo7ma_`）。
-  - `apps --case sqlite`：environment_error，`固定工件缺失或摘要不符 /usr/bin/strace`（VM 的工具版本与固定清单不同，非内核失败；本轮未得到 sqlite 应用通过结果）。
+  - `apps --case sqlite`：首次因 `固定工件缺失或摘要不符 /usr/bin/strace` 报 environment_error；在 VM 测试副本临时跳过 strace 摘要校验后重跑，SQLite 的 RamFS/Ext4 读写与 Ext4 重启恢复通过（`results/apps-vtvm0noz`）。这是 VM 适配环境中的行为验证，因 strace 版本与固定清单不一致，不能作为固定环境正式通过证据。
   - `apps --case nginx`：environment_error，需要隔离 TAP（`results/apps-gt2931rz`）。
-  - `apps --case pi-rs`：environment_error，缺少 `fdtget`（`results/apps-hqg1accz`）。
-- **环境限制**：官方 pin 期望 Ubuntu 24.04、gcc 13、glibc 2.39、QEMU 8.2.2；本 VM 为 Ubuntu 22.04/gcc 11/glibc 2.35/QEMU 8.2.1。为运行本地行为验收，VM 副本对 `tests/pins.py`（`SKIP_LOCAL_TOOL_PINS=1` 跳过工具版本校验；兼容 Python 3.10 的 SHA-256 写法）、`tests/course_session.py`、`tests/observe.py` 和 `versions.json`（QEMU firmware 路径）做了测试补丁，这些补丁不属于提交仓库；因此上述结果是安全分支在 VM 适配环境中的官方脚本行为验证，不能替代固定 24.04 环境上的最终 `check-env`/`package-submission` 验收。`result.json` 的 `versions_sha256` 与 `source_sha256` 已随结果保存，可与分支提交核对。
-- 与 `b7dc7bc` 的关系：`b7dc7bc` 历史结果（37 兼容 + 四应用 + 双核线程 + 基础设备）仍是本轮修改前的基线；本轮安全分支已验证 A 负责的 `platform/lab14/完整 compat/threads/BusyBox` 全部通过，但 sqlite/nginx/pi-rs/完整设备网络测试因环境限制未在本分支复验，需在正式固定环境补跑。
+  - `apps --case pi-rs`：首次 environment_error 为缺少 `fdtget`（`results/apps-hqg1accz`）；在 VM 本地安装 fdtget 后，仍需普通用户、隔离 Linux 网络和本次 TAP，继续报 environment_error（`results/apps-p0tjg1ve`）。
+- **环境限制**：官方 pin 期望 Ubuntu 24.04、gcc 13、glibc 2.39、QEMU 8.2.2；本 VM 为 Ubuntu 22.04/gcc 11/glibc 2.35/QEMU 8.2.1。为运行本地行为验收，VM 副本对 `tests/pins.py`（`SKIP_LOCAL_TOOL_PINS=1` 跳过工具版本校验；兼容 Python 3.10 的 SHA-256 写法）、`tests/course_session.py`、`tests/observe.py`、`tests/final_apps.py`（SQLite 使用时跳过 strace 摘要校验）和 `versions.json`（QEMU firmware 路径）做了测试补丁，这些补丁不属于提交仓库；因此上述结果是安全分支在 VM 适配环境中的官方脚本行为验证，不能替代固定 24.04 环境上的最终 `check-env`/`package-submission` 验收。`result.json` 的 `versions_sha256` 与 `source_sha256` 已随结果保存，可与分支提交核对。
+- 与 `b7dc7bc` 的关系：`b7dc7bc` 历史结果（37 兼容 + 四应用 + 双核线程 + 基础设备）仍是本轮修改前的基线；本轮安全分支已验证 A 负责的 `platform/lab14/完整 compat/threads/BusyBox` 全部通过；SQLite 在 VM 适配环境（跳过 strace 摘要校验）下也通过，但 nginx/pi-rs/完整设备网络测试需要隔离 TAP 和 root 配置，未在本分支复验，需在正式固定环境补跑。
 
 ## 五、跨组复核待办（A2）
 
