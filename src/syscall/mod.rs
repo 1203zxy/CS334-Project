@@ -101,7 +101,7 @@ pub fn handle_syscall(user_context: &mut UserContext, current_process: &Arc<Proc
         134 if matches!(args[0], 15 | 17) => current_process.service.sigaction(current_process, args),
         134..=136 | 138 => misc::sys_noop(),
         137 => Err(Error::new(Errno::EAGAIN)),
-        143..=147 | 149 | 151 | 152 => misc::sys_noop(),
+        n @ (143..=147 | 149 | 151 | 152) => misc::sys_set_id(n, &args, current_process),
         153 => misc::sys_times(args[0], current_process),
         154 | 155 => current_process
             .process_group(args[0] as i32, (user_context.a7() == 154).then_some(args[1] as i32))
@@ -231,14 +231,19 @@ fn sys_readv(
     let mut total = 0usize;
     for index in 0..count {
         let mut raw = [0u8; 16];
-        vfs::copy_from_user(process, iov + index * 16, &mut raw)?;
+        let slot = iov
+            .checked_add(index * 16)
+            .ok_or_else(|| Error::new(Errno::EFAULT))?;
+        vfs::copy_from_user(process, slot, &mut raw)?;
         let base = u64::from_le_bytes(raw[0..8].try_into().unwrap()) as usize;
         let len = u64::from_le_bytes(raw[8..16].try_into().unwrap()) as usize;
         if len == 0 {
             continue;
         }
         let n = sys_read(fd, base, len, process)?.0 as usize;
-        total += n;
+        total = total
+            .checked_add(n)
+            .ok_or_else(|| Error::new(Errno::EFAULT))?;
         if n < len {
             break;
         }

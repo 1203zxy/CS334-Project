@@ -2,12 +2,12 @@ pub mod area;
 pub mod fault;
 pub mod mapping;
 
-use alloc::{collections::linked_list::LinkedList, sync::Arc};
+use alloc::{collections::linked_list::LinkedList, sync::Arc, vec::Vec};
 pub use mapping::VmMapping;
 use ostd::{
     mm::{
-        CachePolicy, FrameAllocOptions, MAX_USERSPACE_VADDR, PAGE_SIZE, PageFlags, PageProperty,
-        Segment, VmSpace, io::util::HasVmReaderWriter,
+        CachePolicy, Frame, FrameAllocOptions, MAX_USERSPACE_VADDR, PAGE_SIZE, PageFlags,
+        PageProperty, Segment, VmSpace, io::util::HasVmReaderWriter,
     },
     sync::SpinLock,
     task::disable_preempt,
@@ -16,7 +16,7 @@ use ostd::{
 use crate::{
     error::{Errno, Error, Result},
     fs::Inode,
-    mm::area::VmArea,
+    mm::{area::VmArea, fault::PageFaultHandler},
     process::Process,
 };
 
@@ -63,7 +63,7 @@ impl MemorySpace {
         self.areas.lock().push_back(area);
     }
 
-    pub fn map(&self, mut area: VmArea) -> Segment<()> {
+    pub fn map(&self, mut area: VmArea) -> Result<Segment<()>> {
         let guard = disable_preempt();
 
         let mut cursor_mut = self
@@ -72,11 +72,11 @@ impl MemorySpace {
                 &guard,
                 &(area.base_vaddr()..(area.base_vaddr() + area.pages() * PAGE_SIZE)),
             )
-            .unwrap();
+            .map_err(|_| Error::new(Errno::ENOMEM))?;
 
         let frames = FrameAllocOptions::new()
             .alloc_segment(area.pages())
-            .unwrap();
+            .map_err(|_| Error::new(Errno::ENOMEM))?;
         for (i, frame) in frames.clone().into_iter().enumerate() {
             cursor_mut.map(
                 frame.clone().into(),
@@ -90,11 +90,11 @@ impl MemorySpace {
 
         self.areas.lock().push_back(area);
 
-        frames
+        Ok(frames)
     }
 
     /// Duplicate self with new physical frames (unless a VMA is shared).
-    pub fn duplicate(&self) -> Self {
+    pub fn duplicate(&self) -> Result<Self> {
         let new_memory_space = MemorySpace::new();
         let guard = disable_preempt();
         let areas = self.areas.lock();
@@ -114,8 +114,7 @@ impl MemorySpace {
                 } else {
                     let new_frame = FrameAllocOptions::new()
                         .alloc_frame()
-                        .map_err(|_| Error::new(Errno::ENOMEM))
-                        .unwrap();
+                        .map_err(|_| Error::new(Errno::ENOMEM))?;
                     new_frame
                         .writer()
                         .write(&mut old_mapping.frame().reader());
@@ -128,7 +127,7 @@ impl MemorySpace {
                         &guard,
                         &(old_mapping.base_vaddr()..(old_mapping.base_vaddr() + PAGE_SIZE)),
                     )
-                    .unwrap();
+                    .map_err(|_| Error::new(Errno::ENOMEM))?;
                 cursor_mut.map(
                     frame.clone().into(),
                     PageProperty::new_user(old_mapping.perms(), CachePolicy::Writeback),
@@ -142,7 +141,7 @@ impl MemorySpace {
             new_areas.push_back(new_area);
         }
         drop(new_areas);
-        new_memory_space
+        Ok(new_memory_space)
     }
 
     pub fn vm_space(&self) -> &Arc<VmSpace> {
@@ -348,6 +347,10 @@ impl MemorySpace {
         let mut areas = self.areas.lock();
         let old = core::mem::replace(&mut *areas, LinkedList::new());
         let mut kept = LinkedList::new();
+        // Shared file mappings must be written back after leaving the
+        // spin-locked, preemption-disabled section: ext4 writeback can block
+        // and yield, which is illegal in atomic context.
+        let mut writebacks: Vec<(Arc<dyn PageFaultHandler>, usize, Frame<()>, usize)> = Vec::new();
         for mut area in old {
             let a_start = area.base_vaddr();
             let a_end = area.end_vaddr();
@@ -356,14 +359,15 @@ impl MemorySpace {
                 continue;
             }
 
-            // Write back shared file mappings that are about to disappear.
+            // Collect shared file mappings that are about to disappear.
             for mapping in area.mappings() {
                 if mapping.base_vaddr() >= start && mapping.base_vaddr() < end {
-                    area.page_fault_handler().writeback(
+                    writebacks.push((
+                        area.page_fault_handler().clone(),
                         mapping.base_vaddr(),
-                        mapping.frame(),
+                        mapping.frame().clone(),
                         area.handler_base(),
-                    );
+                    ));
                 }
             }
 
@@ -403,6 +407,11 @@ impl MemorySpace {
             }
         }
         *areas = kept;
+        drop(areas);
+        drop(guard);
+        for (handler, vaddr, frame, base) in writebacks {
+            handler.writeback(vaddr, &frame, base);
+        }
         Ok(())
     }
 

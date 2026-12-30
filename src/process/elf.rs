@@ -151,7 +151,7 @@ fn load_image(space: &MemorySpace, image: &[u8], fixed_base: usize, pages: &mut 
         let segment_area = VmArea::new(start_page, n, flags);
         let mut area = segment_area;
         area.set_shared(false);
-        let frames = space.map(area);
+        let frames = space.map(area)?;
         frames
             .write_bytes(runtime_va - start_page, source)
             .map_err(|_| format_error())?;
@@ -293,11 +293,12 @@ pub fn create_user_space(
         Arc::new(AllocationPageFaultHandler),
     ));
     space
-        .map(VmArea::new(top_page, STACK_TOP_PAGES, PageFlags::RW))
+        .map(VmArea::new(top_page, STACK_TOP_PAGES, PageFlags::RW))?
         .write_bytes(0, stack.as_slice())
         .map_err(|_| format_error())?;
     // RV64 rt_sigreturn trampoline. The user stack stays non-executable.
-    space.map(VmArea::new(SIGRETURN, 1, PageFlags::R | PageFlags::X))
+    space
+        .map(VmArea::new(SIGRETURN, 1, PageFlags::R | PageFlags::X))?
         .write_bytes(0, &[0x93, 0x08, 0xb0, 0x08, 0x73, 0, 0, 0])
         .map_err(|_| format_error())?;
     let mut context = UserContext::default();

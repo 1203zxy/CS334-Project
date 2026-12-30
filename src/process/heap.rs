@@ -10,7 +10,7 @@ use super::current_process;
 #[derive(Debug)]
 pub struct UserHeap {
     base: AtomicUsize,
-    limit: usize,
+    limit: AtomicUsize,
     current_end: AtomicUsize,
     mapped_end: AtomicUsize,
 }
@@ -23,7 +23,7 @@ impl UserHeap {
     pub fn new_with_base(base: Vaddr, limit: usize) -> Self {
         Self {
             base: AtomicUsize::new(base),
-            limit,
+            limit: AtomicUsize::new(limit),
             current_end: AtomicUsize::new(base),
             mapped_end: AtomicUsize::new(base),
         }
@@ -41,9 +41,9 @@ impl UserHeap {
 
     pub fn reset_to(&self, base: Vaddr, limit: usize) {
         self.base.store(base, Ordering::Release);
+        self.limit.store(limit, Ordering::Release);
         self.current_end.store(base, Ordering::Release);
         self.mapped_end.store(base, Ordering::Release);
-        let _ = limit;
     }
 
     pub fn base(&self) -> Vaddr {
@@ -51,7 +51,7 @@ impl UserHeap {
     }
 
     pub fn limit(&self) -> usize {
-        self.limit
+        self.limit.load(Ordering::Acquire)
     }
 
     pub fn brk(&self, new_end: Option<Vaddr>) -> Option<Vaddr> {
@@ -60,7 +60,8 @@ impl UserHeap {
                 let process = current_process();
                 let base = self.base.load(Ordering::Acquire);
                 let current_end = self.current_end.load(Ordering::Acquire);
-                if new_end > base + self.limit || new_end < base {
+                let limit_end = base.checked_add(self.limit.load(Ordering::Acquire))?;
+                if new_end > limit_end || new_end < base {
                     return None;
                 }
                 if new_end <= current_end {
@@ -75,9 +76,13 @@ impl UserHeap {
 
                 if new_vaddr > old_vaddr {
                     let pages = (new_vaddr - old_vaddr) / PAGE_SIZE;
-                    process
+                    if process
                         .memory_space()
-                        .map(VmArea::new(old_vaddr, pages, PageFlags::RW));
+                        .map(VmArea::new(old_vaddr, pages, PageFlags::RW))
+                        .is_err()
+                    {
+                        return None;
+                    }
                     self.mapped_end.store(new_vaddr, Ordering::Release);
                 }
                 self.current_end.store(new_end, Ordering::Release);
@@ -98,7 +103,7 @@ impl Clone for UserHeap {
     fn clone(&self) -> Self {
         Self {
             base: AtomicUsize::new(self.base.load(Ordering::Acquire)),
-            limit: self.limit,
+            limit: AtomicUsize::new(self.limit.load(Ordering::Acquire)),
             current_end: AtomicUsize::new(self.current_end.load(Ordering::Relaxed)),
             mapped_end: AtomicUsize::new(self.mapped_end.load(Ordering::Relaxed)),
         }
