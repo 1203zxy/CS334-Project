@@ -1,7 +1,7 @@
 use alloc::{collections::VecDeque, sync::Arc};
 use ostd::{
     mm::{VmReader, VmWriter},
-    sync::{Mutex, WaitQueue},
+    sync::Mutex,
 };
 
 use crate::{
@@ -16,8 +16,7 @@ pub struct PipeWriter(Arc<Pipe>);
 
 pub struct Pipe {
     queue: Mutex<State>,
-    readable: WaitQueue,
-    writable: WaitQueue,
+    ino: u64,
 }
 
 struct State {
@@ -38,8 +37,7 @@ impl Pipe {
                 reader_open: true,
                 edges: [0; 2],
             }),
-            readable: WaitQueue::new(),
-            writable: WaitQueue::new(),
+            ino: super::next_io_ino(),
         });
         (
             Arc::new(PipeReader(pipe.clone())),
@@ -51,7 +49,6 @@ impl Pipe {
 impl Drop for PipeWriter {
     fn drop(&mut self) {
         self.0.queue.lock().writer_open = false;
-        self.0.readable.wake_all();
         super::events::notify();
     }
 }
@@ -59,7 +56,6 @@ impl Drop for PipeWriter {
 impl Drop for PipeReader {
     fn drop(&mut self) {
         self.0.queue.lock().reader_open = false;
-        self.0.writable.wake_all();
         super::events::notify();
     }
 }
@@ -105,12 +101,20 @@ impl FileLike for PipeWriter {
                     Ok(total)
                 };
             }
-            if available == 0 {
+            let needed = if total == 0 && source.remain() <= 4096 {
+                source.remain()
+            } else {
+                1
+            };
+            if available < needed {
                 drop(state);
-                self.0.writable.wait_until(|| {
+                if let Err(e) = super::events::wait_io(|| {
                     let state = self.0.queue.lock();
-                    (!state.reader_open || state.bytes.len() < 65536).then_some(())
-                });
+                    (!state.reader_open || state.nonblock[1] || 65536 - state.bytes.len() >= needed)
+                        .then_some(Ok(()))
+                }) {
+                    return if total > 0 { Ok(total) } else { Err(e) };
+                }
                 continue;
             }
             let count = source.remain().min(available);
@@ -132,7 +136,6 @@ impl FileLike for PipeWriter {
             }
             total += copied;
             drop(state);
-            self.0.readable.wake_all();
             super::events::notify();
             if copied < count {
                 break;
@@ -141,6 +144,12 @@ impl FileLike for PipeWriter {
         Ok(total)
     }
 
+    fn special(&self) -> Option<super::Special> {
+        Some(super::Special::Pipe(self.0.ino))
+    }
+    fn available_bytes(&self) -> Result<i32> {
+        Ok(self.0.queue.lock().bytes.len() as i32)
+    }
     fn access_flags(&self) -> u32 {
         1 | if self.0.queue.lock().nonblock[1] {
             NONBLOCK
@@ -150,6 +159,7 @@ impl FileLike for PipeWriter {
     }
     fn set_status_flags(&self, flags: u32) -> Result<()> {
         self.0.queue.lock().nonblock[1] = flags & NONBLOCK != 0;
+        super::events::notify();
         Ok(())
     }
 }
@@ -172,53 +182,22 @@ impl FileLike for PipeReader {
     }
 
     fn read(&self, mut output: VmWriter) -> Result<usize> {
-        if output.avail() == 0 {
-            return Ok(0);
-        }
-        self.0
-            .readable
-            .wait_until(|| {
-                let mut state = self.0.queue.lock();
-                if state.bytes.is_empty() && state.writer_open {
-                    if state.nonblock[0] {
-                        return Some(Err(Error::new(Errno::EAGAIN)));
-                    }
-                    return None;
-                }
-                // Blocking may have run another process on this hart. Restore
-                // the caller's page table before copying to its user pointer.
-                crate::process::current_process()
-                    .memory_space()
-                    .vm_space()
-                    .activate();
-                let count = output.avail().min(state.bytes.len());
-                let mut copied = 0;
-                while copied < count {
-                    let byte = *state.bytes.front().unwrap();
-                    if output.write_val(&byte).is_err() {
-                        if copied == 0 {
-                            return Some(Err(Error::new(Errno::EFAULT)));
-                        }
-                        break;
-                    }
-                    state.bytes.pop_front();
-                    copied += 1;
-                }
-                if state.bytes.len() + copied == 65536 && copied != 0 {
-                    state.edges[1] = state.edges[1].wrapping_add(1);
-                }
-                Some(Ok(copied))
-            })
-            .inspect(|_| {
-                self.0.writable.wake_all();
-                super::events::notify();
-            })
+        self.read_many(core::slice::from_mut(&mut output))
+    }
+    fn read_vectored(&self, mut outputs: alloc::vec::Vec<VmWriter>) -> Result<usize> {
+        self.read_many(&mut outputs)
     }
 
     fn write(&self, _reader: VmReader) -> Result<usize> {
         Err(Error::new(Errno::EBADF))
     }
 
+    fn special(&self) -> Option<super::Special> {
+        Some(super::Special::Pipe(self.0.ino))
+    }
+    fn available_bytes(&self) -> Result<i32> {
+        Ok(self.0.queue.lock().bytes.len() as i32)
+    }
     fn access_flags(&self) -> u32 {
         if self.0.queue.lock().nonblock[0] {
             NONBLOCK
@@ -228,6 +207,43 @@ impl FileLike for PipeReader {
     }
     fn set_status_flags(&self, flags: u32) -> Result<()> {
         self.0.queue.lock().nonblock[0] = flags & NONBLOCK != 0;
+        super::events::notify();
         Ok(())
+    }
+}
+
+impl PipeReader {
+    fn read_many(&self, outputs: &mut [VmWriter]) -> Result<usize> {
+        if outputs.iter().all(|w| w.avail() == 0) {
+            return Ok(0);
+        }
+        super::events::wait_io(|| {
+            let mut state = self.0.queue.lock();
+            if state.bytes.is_empty() && state.writer_open {
+                return state.nonblock[0].then_some(Err(Error::new(Errno::EAGAIN)));
+            }
+            let full = state.bytes.len() == 65536;
+            let mut copied = 0;
+            'copy: for output in outputs.iter_mut() {
+                while output.avail() != 0 {
+                    let Some(byte) = state.bytes.front() else {
+                        break 'copy;
+                    };
+                    if output.write_val(byte).is_err() {
+                        if copied == 0 {
+                            return Some(Err(Error::new(Errno::EFAULT)));
+                        }
+                        break 'copy;
+                    }
+                    state.bytes.pop_front();
+                    copied += 1;
+                }
+            }
+            if full && copied != 0 {
+                state.edges[1] = state.edges[1].wrapping_add(1);
+            }
+            Some(Ok(copied))
+        })
+        .inspect(|_| super::events::notify())
     }
 }

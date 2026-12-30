@@ -62,6 +62,9 @@ impl EventFd {
     }
 }
 impl FileLike for EventFd {
+    fn special(&self) -> Option<super::Special> {
+        Some(super::Special::Anonymous)
+    }
     fn access_flags(&self) -> u32 {
         2 | (self.state.lock().flags & NONBLOCK)
     }

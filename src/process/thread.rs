@@ -138,6 +138,7 @@ impl Process {
             .is_ok()
         {
             crate::syscall::futex::cancel(self.pid);
+            crate::fs::events::notify();
         }
     }
 

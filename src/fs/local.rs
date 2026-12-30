@@ -7,12 +7,12 @@ use crate::{
 use alloc::{collections::VecDeque, sync::Arc, vec, vec::Vec};
 use core::sync::atomic::{AtomicU32, Ordering};
 use ostd::{
-    mm::{FallibleVmRead, FallibleVmWrite, VmReader, VmWriter},
+    mm::{FallibleVmRead, VmReader, VmWriter},
     sync::Mutex,
 };
 
 const NONBLOCK: u32 = 0x800;
-const LIMIT: usize = 65536;
+pub(crate) const LIMIT: usize = 65536;
 #[derive(Default)]
 struct Queue {
     data: VecDeque<Vec<u8>>,
@@ -24,6 +24,7 @@ pub struct LocalSocket {
     queues: Arc<Mutex<[Queue; 2]>>,
     side: usize,
     packet: bool,
+    ino: u64,
     flags: AtomicU32,
 }
 impl LocalSocket {
@@ -34,6 +35,7 @@ impl LocalSocket {
                 queues: queues.clone(),
                 side,
                 packet,
+                ino: super::next_io_ino(),
                 flags: AtomicU32::new(flags & NONBLOCK),
             })
         })
@@ -89,29 +91,54 @@ impl LocalSocket {
         })
     }
     pub fn receive(&self, mut dst: VmWriter, nowait: bool, peek: bool) -> Result<usize> {
-        if dst.avail() == 0 {
+        self.receive_many(core::slice::from_mut(&mut dst), nowait, peek)
+    }
+    pub fn is_packet(&self) -> bool {
+        self.packet
+    }
+
+    fn receive_many(&self, dst: &mut [VmWriter], nowait: bool, peek: bool) -> Result<usize> {
+        if dst.iter().all(|w| w.avail() == 0) {
             return Ok(0);
         }
         self.wait(nowait, |local, peer| {
-            let Some(buf) = local.data.front_mut() else {
+            if local.data.is_empty() {
                 return Ok(peer.closed.then_some(0));
-            };
-            let n = dst.avail().min(buf.len());
-            dst.write_fallible(&mut VmReader::from(&buf[..n]))
-                .map_err(|_| Error::new(Errno::EFAULT))?;
+            }
+            let mut total = 0;
+            for buf in &local.data {
+                let n = match super::scatter(dst, buf) {
+                    Ok(n) => n,
+                    Err(_) if total > 0 => break,
+                    Err(e) => return Err(e),
+                };
+                total += n;
+                if self.packet || n < buf.len() {
+                    break;
+                }
+            }
             if !peek {
                 if local.used == LIMIT {
                     peer.edges[1] = peer.edges[1].wrapping_add(1);
                 }
-                if self.packet || n == buf.len() {
-                    local.used -= buf.len().max(1);
-                    local.data.pop_front();
+                if self.packet {
+                    if let Some(buf) = local.data.pop_front() {
+                        local.used -= buf.len().max(1);
+                    }
                 } else {
-                    buf.drain(..n);
-                    local.used -= n;
+                    let mut remaining = total;
+                    while let Some(buf) = local.data.front_mut() {
+                        if remaining < buf.len() {
+                            buf.drain(..remaining);
+                            break;
+                        }
+                        remaining -= buf.len();
+                        local.data.pop_front();
+                    }
+                    local.used -= total;
                 }
             }
-            Ok(Some(n))
+            Ok(Some(total))
         })
     }
 }
@@ -122,6 +149,23 @@ impl Drop for LocalSocket {
     }
 }
 impl FileLike for LocalSocket {
+    fn special(&self) -> Option<super::Special> {
+        Some(super::Special::Socket(self.ino))
+    }
+    fn available_bytes(&self) -> Result<i32> {
+        let queues = self.queues.lock();
+        let q = &queues[self.side];
+        // Queue accounting charges one byte for an empty packet.
+        let bytes = if self.packet {
+            q.data.iter().map(Vec::len).sum()
+        } else {
+            q.used
+        };
+        Ok(bytes as i32)
+    }
+    fn read_vectored(&self, mut dst: Vec<VmWriter>) -> Result<usize> {
+        self.receive_many(&mut dst, false, false)
+    }
     fn as_local(&self) -> Option<&LocalSocket> {
         Some(self)
     }

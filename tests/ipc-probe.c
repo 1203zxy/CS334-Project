@@ -5,6 +5,12 @@
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
+#include <pthread.h>
+#include <sys/eventfd.h>
+#include <sys/ioctl.h>
+#include <sys/stat.h>
+#include <sys/sendfile.h>
+#include <sys/uio.h>
 #include <sys/epoll.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
@@ -22,7 +28,107 @@ static void on_exit_child(int signal, siginfo_t *info, void *ctx) {
     errno = saved;
 }
 
+static void vector_io(void) {
+    int fd[2], on = 1, n;
+    struct stat a, b;
+    char data[8] = {0};
+    struct iovec src[] = {{"ab", 2}, {"cd", 2}};
+    struct iovec dst[] = {{data, 1}, {data+1, 3}};
+    assert(pipe(fd) == 0);
+    assert(!fstat(fd[0], &a) && S_ISFIFO(a.st_mode));
+    assert(!fstat(fd[1], &b) && a.st_ino == b.st_ino && a.st_dev == b.st_dev);
+    assert(write(fd[1], "x", 1) == 1 && readv(fd[0], dst, 2) == 1 && data[0] == 'x');
+    assert(writev(fd[1], src, 2) == 4);
+    assert(!ioctl(fd[0], FIONREAD, &n) && n == 4);
+    assert(readv(fd[0], dst, 2) == 4 && !memcmp(data, "abcd", 4));
+    close(fd[0]); close(fd[1]);
+
+    assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, fd));
+    assert(!fstat(fd[0], &a) && S_ISSOCK(a.st_mode));
+    assert(!ioctl(fd[0], FIONBIO, &on) && (fcntl(fd[0], F_GETFL) & O_NONBLOCK));
+    assert(write(fd[1], "y", 1) == 1 && readv(fd[0], dst, 2) == 1 && data[0] == 'y');
+    assert(write(fd[1], "ab", 2) == 2 && write(fd[1], "cd", 2) == 2);
+    assert(!ioctl(fd[0], FIONREAD, &n) && n == 4);
+    assert(readv(fd[0], dst, 2) == 4 && !memcmp(data, "abcd", 4));
+    close(fd[0]); close(fd[1]);
+
+    assert(!socketpair(AF_UNIX, SOCK_SEQPACKET, 0, fd));
+    assert(writev(fd[0], src, 2) == 4 && read(fd[1], data, sizeof data) == 4);
+    assert(!memcmp(data, "abcd", 4));
+    assert(write(fd[0], "123456", 6) == 6 && write(fd[0], "Z", 1) == 1);
+    assert(!ioctl(fd[1], FIONREAD, &n) && n == 7);
+    assert(readv(fd[1], dst, 2) == 4 && !memcmp(data, "1234", 4));
+    assert(read(fd[1], data, sizeof data) == 1 && data[0] == 'Z');
+    close(fd[0]); close(fd[1]);
+    int event = eventfd(0, 0), ep = epoll_create1(0);
+    assert(!fstat(event, &a) && !(a.st_mode & S_IFMT));
+    assert(!fstat(ep, &b) && !(b.st_mode & S_IFMT));
+    assert(!ioctl(ep, FIONBIO, &on) && (fcntl(ep, F_GETFL) & O_NONBLOCK));
+    assert(!ioctl(event, FIONBIO, &on) && (fcntl(event, F_GETFL) & O_NONBLOCK));
+    close(event); close(ep);
+}
+
+static void transfer(void) {
+    char buf[8];
+    int pair[2], file = open("transfer.tmp", O_CREAT|O_EXCL|O_RDWR, 0600);
+    assert(file >= 0 && !unlink("transfer.tmp"));
+    assert(write(file, "abcdefgh", 8) == 8 && lseek(file, 0, SEEK_SET) == 0);
+    assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
+    off_t offset = 4;
+    assert(sendfile(pair[0], file, &offset, 8) == 4 && offset == 8);
+    assert(read(pair[1], buf, 8) == 4 && !memcmp(buf, "efgh", 4));
+    assert(lseek(file, 0, SEEK_CUR) == 0);
+    assert(sendfile(pair[0], file, NULL, 4) == 4 && lseek(file, 0, SEEK_CUR) == 4);
+    assert(read(pair[1], buf, 8) == 4 && !memcmp(buf, "abcd", 4));
+    close(file); close(pair[0]); close(pair[1]);
+}
+
+struct waiting { int ready, fd, lock; };
+static void *wait_for_io(void *arg) {
+    struct waiting *w = arg;
+    char c;
+    assert(write(w->ready, "r", 1) == 1);
+    if (w->lock) {
+        struct flock l = {.l_type=F_WRLCK, .l_whence=SEEK_SET};
+        assert(fcntl(w->fd, F_SETLKW, &l) == -1 && errno == EINTR);
+    } else {
+        assert(read(w->fd, &c, 1) == -1 && errno == EINTR);
+    }
+    return NULL;
+}
+
+// Parent retains the writer or record lock until its child has shut down.
+static void shutdown_group(int lock) {
+    int p[2], ready[2], status;
+    assert(!pipe(ready) && !pipe(p));
+    int fd = p[0];
+    if (lock) {
+        fd = open("lock.tmp", O_CREAT|O_EXCL|O_RDWR, 0600);
+        assert(fd >= 0 && !unlink("lock.tmp"));
+        struct flock l = {.l_type=F_WRLCK, .l_whence=SEEK_SET};
+        assert(!fcntl(fd, F_SETLK, &l));
+    }
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (!pid) {
+        pthread_t thread;
+        struct waiting w = {ready[1], fd, lock};
+        char c;
+        assert(!pthread_create(&thread, NULL, wait_for_io, &w));
+        assert(read(ready[0], &c, 1) == 1);
+        usleep(20000);
+        _exit(19);
+    }
+    assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 19);
+    if (lock) close(fd);
+    close(p[0]); close(p[1]); close(ready[0]); close(ready[1]);
+}
+
 int main(void) {
+    vector_io();
+    transfer();
+    shutdown_group(0);
+    shutdown_group(1);
     int pair[2], pipefd[2], status;
     char buf[16];
     int nullfd = open("/dev/null", O_RDWR);

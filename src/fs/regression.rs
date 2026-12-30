@@ -109,6 +109,10 @@ pub(super) fn run() -> Result<()> {
     let mut buf = [0u8; 5];
     assert_eq!(shared.read(VmWriter::from(&mut buf[..]).to_fallible())?, 2);
     assert_eq!(&buf[..2], b"bc");
+    // A transfer sampled position 1 before the alias advanced it to 3.
+    // Completing that transfer must not add another two bytes.
+    file.commit_sendfile(1, 3)?;
+    assert_eq!(shared.seek(0, 1)?, 3);
     assert_eq!(file.read(VmWriter::from(&mut buf[..]).to_fallible())?, 0);
     node.truncate(1)?;
     file.seek(3, 0)?;

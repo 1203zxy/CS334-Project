@@ -24,7 +24,10 @@ def main():
         "program_path": b"/bin/ipc", "cwd": b"/ram", "uid": b"1000", "gid": b"1000",
     })
     lines, _ = boot(out, "guest", 2, ["-initrd", "ipc.request", "-append", f"course_nonce={nonce}"])
-    print(verdict(lines, nonce, "ipc", program, ["ipc ok"]))
+    result = verdict(lines, nonce, "ipc", program, ["ipc ok"])
+    print(result)
+    if result["status"] != "passed":
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

@@ -3,14 +3,14 @@ use crate::{
     fs::{FileLike, POLLERR, POLLHUP, POLLIN, POLLOUT},
     process::current_process,
 };
-use ostd::mm::{FallibleVmRead, FallibleVmWrite, VmReader, VmWriter};
+use ostd::mm::{FallibleVmRead, VmReader, VmWriter};
 use smoltcp::wire::{IpAddress, IpEndpoint};
 
 const NONBLOCK: u32 = 0x800;
 const RDHUP: i16 = 0x2000;
 const ANY: Addr = Addr::new(Ip::UNSPECIFIED, 0);
 
-pub struct Socket(Mutex<Inner>);
+pub struct Socket(Mutex<Inner>, u64);
 
 enum Mode {
     Idle,
@@ -158,7 +158,7 @@ impl Inner {
 }
 impl Socket {
     pub fn new(nonblock: bool) -> Self {
-        Self(Mutex::new(Inner::new(nonblock)))
+        Self(Mutex::new(Inner::new(nonblock)), crate::fs::next_io_ino())
     }
 
     // Lock order: open file, then protocol stack. Never park a waiter with either held.
@@ -271,7 +271,7 @@ impl Socket {
                 if !pool.iter().any(|&h| connected(n.tcp(h))) {
                     s.edges[0] = s.edges[0].wrapping_add(1);
                 }
-                return Ok(Self(Mutex::new(child)));
+                return Ok(Self(Mutex::new(child), crate::fs::next_io_ino()));
             }
             Err(Error::new(Errno::EAGAIN))
         })
@@ -378,7 +378,10 @@ impl Socket {
         })
     }
     pub fn receive(&self, mut dst: VmWriter, dontwait: bool, peek: bool) -> Result<usize> {
-        if dst.avail() == 0 {
+        self.receive_many(core::slice::from_mut(&mut dst), dontwait, peek)
+    }
+    fn receive_many(&self, dst: &mut [VmWriter], dontwait: bool, peek: bool) -> Result<usize> {
+        if dst.iter().all(|w| w.avail() == 0) {
             return Ok(0);
         }
         self.wait(dontwait, |s, n| {
@@ -391,7 +394,8 @@ impl Socket {
             }
             let count = tcp
                 .recv(|buf| {
-                    let (count, result) = copied(dst.write_fallible(&mut VmReader::from(&*buf)));
+                    let result = crate::fs::scatter(dst, buf);
+                    let count = result.as_ref().copied().unwrap_or(0);
                     (if peek { 0 } else { count }, result)
                 })
                 .map_err(|_| Error::new(Errno::ECONNRESET))??;
@@ -435,6 +439,11 @@ fn copied<E>(r: core::result::Result<usize, (E, usize)>) -> (usize, Result<usize
     }
 }
 impl FileLike for Socket {
+    fn special(&self) -> Option<crate::fs::Special> { Some(crate::fs::Special::Socket(self.1)) }
+    fn available_bytes(&self) -> Result<i32> { self.available() }
+    fn read_vectored(&self, mut dst: Vec<VmWriter>) -> Result<usize> {
+        self.receive_many(&mut dst, false, false)
+    }
     fn as_socket(&self) -> Option<&Self> {
         Some(self)
     }

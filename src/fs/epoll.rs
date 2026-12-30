@@ -4,6 +4,7 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
+use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use ostd::{
     mm::{VmReader, VmWriter},
     sync::Mutex,
@@ -51,10 +52,10 @@ impl Watch {
     }
 }
 
-pub struct Epoll(Mutex<Vec<Watch>>);
+pub struct Epoll(Mutex<Vec<Watch>>, AtomicU32);
 impl Epoll {
     pub fn new() -> Self {
-        Self(Mutex::new(Vec::new()))
+        Self(Mutex::new(Vec::new()), AtomicU32::new(0))
     }
 
     pub fn control(
@@ -137,11 +138,18 @@ impl Epoll {
     }
 }
 impl FileLike for Epoll {
+    fn special(&self) -> Option<super::Special> {
+        Some(super::Special::Anonymous)
+    }
     fn as_epoll(&self) -> Option<&Self> {
         Some(self)
     }
     fn access_flags(&self) -> u32 {
-        2
+        2 | self.1.load(Relaxed)
+    }
+    fn set_status_flags(&self, flags: u32) -> Result<()> {
+        self.1.store(flags & super::util::O_NONBLOCK, Relaxed);
+        Ok(())
     }
     fn read(&self, _: VmWriter) -> Result<usize> {
         Err(Error::new(Errno::EINVAL))

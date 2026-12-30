@@ -1,7 +1,5 @@
 use alloc::{sync::Arc, vec};
-use ostd::{
-    mm::{FallibleVmRead, VmReader, VmWriter},
-};
+use ostd::mm::{FallibleVmRead, VmReader, VmWriter};
 
 use crate::{
     console::{input_ready, receive_byte, write_bytes},
@@ -15,7 +13,71 @@ pub const POLLERR: i16 = 0x0008;
 pub const POLLHUP: i16 = 0x0010;
 pub const POLLNVAL: i16 = 0x0020;
 
+#[derive(Clone, Copy)]
+pub enum Special {
+    Pipe(u64),
+    Socket(u64),
+    Anonymous,
+}
+
+// Synthetic inode numbers must not expose kernel addresses.
+pub(crate) fn next_io_ino() -> u64 {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+// Return exactly the prefix delivered before a fault. The caller commits
+// that count to the receive queue while still holding its lock.
+pub(crate) fn scatter(outputs: &mut [VmWriter], data: &[u8]) -> Result<usize> {
+    use ostd::mm::FallibleVmWrite;
+    let mut src = VmReader::from(data);
+    for dst in outputs {
+        if src.remain() == 0 {
+            break;
+        }
+        let before = data.len() - src.remain();
+        if let Err((_, partial)) = dst.write_fallible(&mut src) {
+            return if before + partial == 0 {
+                Err(Error::new(Errno::EFAULT))
+            } else {
+                Ok(before + partial)
+            };
+        }
+    }
+    Ok(data.len() - src.remain())
+}
+
 pub trait FileLike: Sync + Send {
+    fn special(&self) -> Option<Special> {
+        None
+    }
+    fn available_bytes(&self) -> Result<i32> {
+        Err(Error::new(Errno::ENOTTY))
+    }
+
+    fn read_vectored(&self, outputs: alloc::vec::Vec<VmWriter>) -> Result<usize> {
+        let mut total = 0;
+        for dst in outputs {
+            let len = dst.avail();
+            match self.read(dst) {
+                Ok(n) => {
+                    total += n;
+                    if n < len {
+                        break;
+                    }
+                }
+                Err(_) if total > 0 => break,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(total)
+    }
+
+    fn commit_sendfile(&self, _start: usize, _end: usize) -> Result<()> {
+        Err(Error::new(Errno::ESPIPE))
+    }
+
     fn read(&self, writer: VmWriter) -> Result<usize>;
     fn write(&self, reader: VmReader) -> Result<usize>;
 

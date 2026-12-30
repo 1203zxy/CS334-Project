@@ -33,3 +33,17 @@ pub fn wait<T>(
         }
     })
 }
+
+/// Pipe and record-lock operations must not miss a group exit between
+/// checking readiness and sleeping. Use the same queue for both changes.
+pub fn wait_io<T>(mut check: impl FnMut() -> Option<Result<T>>) -> Result<T> {
+    let proc = crate::process::current_process();
+    let space = proc.memory_space();
+    CHANGED.wait_until(|| {
+        if proc.exiting() {
+            return Some(Err(Error::new(Errno::EINTR)));
+        }
+        space.vm_space().activate();
+        check()
+    })
+}

@@ -37,7 +37,7 @@ use crate::syscall::read::sys_read;
 use crate::syscall::time::sys_clock_gettime;
 use crate::syscall::uname::sys_uname;
 use crate::syscall::wait4::sys_wait4;
-use crate::syscall::write::{sys_write, sys_writev};
+use crate::syscall::write::{sys_readv, sys_write, sys_writev};
 
 pub struct SyscallReturn(pub isize);
 
@@ -201,9 +201,9 @@ fn sys_ioctl(
     process: &Arc<Process>,
 ) -> Result<SyscallReturn> {
     let file = process.file_table().get(fd).ok_or(Error::new(Errno::EBADF))?.file().clone();
-    if let Some(socket) = file.as_socket() {
+    if file.special().is_some() {
         match request {
-            0x541b => vfs::copy_to_user(process, arg, &socket.available()?.to_ne_bytes())?,
+            0x541b => vfs::copy_to_user(process, arg, &file.available_bytes()?.to_ne_bytes())?,
             0x5421 => {
                 let mut raw = [0; 4];
                 vfs::copy_from_user(process, arg, &mut raw)?;
@@ -217,36 +217,4 @@ fn sys_ioctl(
     // programs such as sqlite3 keep non-interactive, machine-readable output
     // instead of switching to line editing or table formatting.
     Err(Error::new(Errno::ENOTTY))
-}
-
-fn sys_readv(
-    fd: i32,
-    iov: usize,
-    count: usize,
-    process: &Arc<Process>,
-) -> Result<SyscallReturn> {
-    if count > 1024 {
-        return Err(Error::new(Errno::EINVAL));
-    }
-    let mut total = 0usize;
-    for index in 0..count {
-        let mut raw = [0u8; 16];
-        let slot = iov
-            .checked_add(index * 16)
-            .ok_or_else(|| Error::new(Errno::EFAULT))?;
-        vfs::copy_from_user(process, slot, &mut raw)?;
-        let base = u64::from_le_bytes(raw[0..8].try_into().unwrap()) as usize;
-        let len = u64::from_le_bytes(raw[8..16].try_into().unwrap()) as usize;
-        if len == 0 {
-            continue;
-        }
-        let n = sys_read(fd, base, len, process)?.0 as usize;
-        total = total
-            .checked_add(n)
-            .ok_or_else(|| Error::new(Errno::EFAULT))?;
-        if n < len {
-            break;
-        }
-    }
-    Ok(SyscallReturn(total as isize))
 }

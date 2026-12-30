@@ -9,7 +9,7 @@ use alloc::sync::Arc;
 use core::sync::atomic::Ordering::Relaxed;
 use ostd::mm::{FallibleVmWrite, VmReader};
 
-fn file(p: &Process, fd: usize) -> Result<Arc<dyn FileLike>> {
+pub(super) fn file(p: &Process, fd: usize) -> Result<Arc<dyn FileLike>> {
     Ok(p.file_table()
         .get(fd as i32)
         .ok_or(Error::new(Errno::EBADF))?
@@ -44,6 +44,30 @@ fn chmod(p: &Process, node: Arc<dyn Inode>, mode: usize) -> Result<()> {
     }
     node.chmod(mode as u32)
 }
+fn stat_fd(p: &Process, fd: usize, ptr: usize) -> Result<()> {
+    use crate::fs::Special;
+    let f = file(p, fd)?;
+    if let Some(node) = f.as_inode() {
+        return stat(p, node, ptr);
+    }
+    // RV64 stat for objects outside the mounted inode namespace.
+    let (dev, ino, mode): (u64, u64, u32) = match f.special() {
+        Some(Special::Pipe(n)) => (10, n, 0o010600),
+        Some(Special::Socket(n)) => (11, n, 0o140777),
+        Some(Special::Anonymous) => (12, 1, 0o600),
+        None => return Err(Error::new(Errno::EINVAL)),
+    };
+    let mut buf = [0u8; 128];
+    buf[0..8].copy_from_slice(&dev.to_le_bytes());
+    buf[8..16].copy_from_slice(&ino.to_le_bytes());
+    buf[16..20].copy_from_slice(&mode.to_le_bytes());
+    buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+    buf[24..28].copy_from_slice(&p.fs.cred.uid.to_le_bytes());
+    buf[28..32].copy_from_slice(&p.fs.cred.gid.to_le_bytes());
+    buf[56..60].copy_from_slice(&4096u32.to_le_bytes());
+    copyout(p, ptr, &buf)
+}
+
 fn stat(p: &Process, node: Arc<dyn Inode>, ptr: usize) -> Result<()> {
     let perm = node.permissions()?;
     let kind = match node.typ() {
@@ -309,19 +333,18 @@ pub(super) fn dispatch(n: usize, args: [usize; 6], p: &Process) -> Result<Syscal
         }
         79 | 80 => {
             if n == 80 {
-                stat(p, inode(p, a)?, b)?
+                stat_fd(p, a, b)?
             } else {
                 if d & !0x1900 != 0 {
                     return Err(invalid());
                 }
-                let node = if d & 4096 != 0
+                if d & 4096 != 0
                     && super::exec::user_string(&p.memory_space(), b, 4096)?.is_empty()
                 {
-                    inode(p, a)?
+                    stat_fd(p, a, c)?
                 } else {
-                    lookup_at(p, a, b, d)?
-                };
-                stat(p, node, c)?
+                    stat(p, lookup_at(p, a, b, d)?, c)?
+                }
             }
             0
         }
@@ -460,7 +483,7 @@ fn sendfile(p: &Process, out: usize, input: usize, offset: usize, count: usize) 
     }
     let sent = dst.write(VmReader::from(&buf[..n]).to_fallible())?;
     if offset == 0 {
-        src.seek(sent as isize, 1)?;
+        src.commit_sendfile(pos, pos + sent)?;
     } else {
         super::vfs::copy_to_user(p, offset, &(pos + sent).to_ne_bytes())?;
     }

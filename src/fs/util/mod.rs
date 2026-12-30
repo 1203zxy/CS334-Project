@@ -72,6 +72,15 @@ impl FileLike for FileInode {
             .ok_or(Error::new(Errno::EINVAL))?;
         Ok(*pos)
     }
+    // Never hold the position mutex across a blocking destination write.
+    // A concurrent read or seek owns its new offset; do not add sent twice.
+    fn commit_sendfile(&self, start: usize, end: usize) -> Result<()> {
+        let mut pos = self.position.lock();
+        if *pos == start {
+            *pos = end;
+        }
+        Ok(())
+    }
     fn access_flags(&self) -> u32 {
         (match (self.readable, self.writable) {
             (true, true) => 2,

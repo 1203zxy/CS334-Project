@@ -6,6 +6,8 @@ pub mod ext4;
 pub mod locks;
 use access::{Credentials, Permissions};
 mod file;
+pub use file::Special;
+pub(crate) use file::{next_io_ino, scatter};
 pub mod events;
 pub mod eventfd;
 pub mod epoll;

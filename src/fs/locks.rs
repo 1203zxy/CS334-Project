@@ -1,7 +1,7 @@
 //! POSIX process-owned byte range locks. Ranges are half-open.
 use crate::error::{Errno, Error, Result};
 use alloc::vec::Vec;
-use ostd::sync::{Mutex, WaitQueue};
+use ostd::sync::Mutex;
 
 #[derive(Clone, Copy)]
 pub struct RangeLock {
@@ -18,13 +18,11 @@ impl RangeLock {
 
 pub struct Locks {
     held: Mutex<Vec<RangeLock>>,
-    changed: WaitQueue,
 }
 impl Locks {
     pub fn new() -> Self {
         Self {
             held: Mutex::new(Vec::new()),
-            changed: WaitQueue::new(),
         }
     }
     pub fn release(&self, pid: usize) {
@@ -33,7 +31,7 @@ impl Locks {
         held.retain(|l| l.pid != pid);
         if held.len() != before {
             drop(held);
-            self.changed.wake_all();
+            super::events::notify();
         }
     }
     pub fn apply(
@@ -101,10 +99,14 @@ impl Locks {
             }
             drop(held);
             if relaxed {
-                self.changed.wake_all();
+                super::events::notify();
             }
             Some(Ok(None))
         };
-        self.changed.wait_until(try_lock)
+        if blocking {
+            super::events::wait_io(try_lock)
+        } else {
+            try_lock().unwrap_or_else(|| Err(Error::new(Errno::EAGAIN)))
+        }
     }
 }
