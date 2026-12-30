@@ -27,13 +27,19 @@ pub fn sys_clone(
     const SIGHAND: u64 = 0x800;
     const THREAD: u64 = 0x10000;
     const SYSVSEM: u64 = 0x40000;
+    const DETACHED: u64 = 0x400000;
     const SETTLS: u64 = 0x80000;
     const PARENT_SETTID: u64 = 0x100000;
     const CHILD_CLEARTID: u64 = 0x200000;
     const CHILD_SETTID: u64 = 0x1000000;
     const SHARED: u64 = VM | FS | FILES | SIGHAND | THREAD;
-    const SUPPORTED: u64 =
-        SHARED | SYSVSEM | SETTLS | PARENT_SETTID | CHILD_CLEARTID | CHILD_SETTID;
+    const SUPPORTED: u64 = SHARED
+        | SYSVSEM
+        | DETACHED
+        | SETTLS
+        | PARENT_SETTID
+        | CHILD_CLEARTID
+        | CHILD_SETTID;
     if clone_flags & THREAD != 0 {
         if clone_flags & SHARED != SHARED || child_stack == 0 {
             return Err(Error::new(Errno::EINVAL));
@@ -68,7 +74,7 @@ pub fn sys_clone(
     {
         return Err(Error::new(Errno::ENOSYS));
     }
-    let child_process = current_process.fork(&user_context);
+    let child_process = current_process.fork(&user_context)?;
 
     child_process.run();
 

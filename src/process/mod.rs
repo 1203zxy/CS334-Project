@@ -24,6 +24,7 @@ use spin::Once;
 
 use crate::error::{Errno, Error, Result};
 use crate::fs::file_table::FileTable;
+use crate::fs::InodeType;
 use crate::mm::MemorySpace;
 use crate::process::heap::UserHeap;
 use crate::process::status::ProcessStatus;
@@ -55,6 +56,10 @@ fn interpreter_image(
         .root_inode();
     let path = crate::fs::util::PathString::for_user(name.to_string(), fs.cred);
     let node = path.lookup(root)?;
+    if node.typ() != InodeType::File {
+        return Err(Error::new(Errno::EACCES));
+    }
+    fs.cred.check(node.as_ref(), 1)?;
     let size = node.size()?;
     if size == 0 || size > 64 * 1024 * 1024 {
         return Err(Error::new(Errno::ENOEXEC));
@@ -158,8 +163,8 @@ impl Process {
         Ok(process)
     }
 
-    pub fn fork(self: &Arc<Self>, user_context: &UserContext) -> Arc<Process> {
-        let memory_space = self.memory_space().duplicate();
+    pub fn fork(self: &Arc<Self>, user_context: &UserContext) -> Result<Arc<Process>> {
+        let memory_space = self.memory_space().duplicate()?;
 
         let user_context = {
             let mut ctx = user_context.clone();
@@ -184,7 +189,7 @@ impl Process {
             fs: self.fs.fork(),
         });
 
-        let task = create_user_task(Thread::leader(&child_process, current_thread().fpu.lock().clone()), Box::new(user_context)).expect("fork task");
+        let task = create_user_task(Thread::leader(&child_process, current_thread().fpu.lock().clone()), Box::new(user_context))?;
         child_process.task.call_once(|| task);
         child_process.status.set_runnable();
 
@@ -195,7 +200,7 @@ impl Process {
             .lock()
             .insert(child_process.pid(), child_process.clone());
 
-        child_process
+        Ok(child_process)
     }
 
     pub fn exec(&self, binary: &[u8], path: &[u8], args: &[alloc::vec::Vec<u8>],

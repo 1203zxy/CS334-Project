@@ -16,6 +16,14 @@ const MAP_PRIVATE: u32 = 0x02;
 const MAP_FIXED: u32 = 0x10;
 const MAP_ANONYMOUS: u32 = 0x20;
 
+fn align_length(length: usize) -> Result<usize> {
+    let aligned = length
+        .checked_add(PAGE_SIZE - 1)
+        .map(|v| v & !(PAGE_SIZE - 1))
+        .ok_or_else(|| Error::new(Errno::ENOMEM))?;
+    Ok(aligned)
+}
+
 fn flags(protection: usize) -> Result<PageFlags> {
     if protection & !7 != 0 || protection & (PROT_WRITE | PROT_EXEC) == (PROT_WRITE | PROT_EXEC) {
         return Err(Error::new(Errno::EINVAL));
@@ -48,7 +56,7 @@ pub fn sys_mmap(
     if address % PAGE_SIZE != 0 || offset % PAGE_SIZE != 0 {
         return Err(Error::new(Errno::EINVAL));
     }
-    let length = length.align_up(PAGE_SIZE);
+    let length = align_length(length)?;
     if length > 512 * 1024 * 1024 {
         return Err(Error::new(Errno::ENOMEM));
     }
@@ -108,7 +116,7 @@ pub fn sys_munmap(address: usize, length: usize, process: &Arc<Process>) -> Resu
     if address % PAGE_SIZE != 0 || length == 0 {
         return Err(Error::new(Errno::EINVAL));
     }
-    let length = length.align_up(PAGE_SIZE);
+    let length = align_length(length)?;
     process.memory_space().unmap(address, length)?;
     Ok(SyscallReturn(0))
 }

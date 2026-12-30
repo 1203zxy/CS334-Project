@@ -1,6 +1,7 @@
 use alloc::sync::Arc;
 use log::debug;
 use ostd::{mm::Vaddr};
+use zerocopy::IntoBytes;
 
 use crate::error::{Errno, Error, Result};
 use crate::process::{Process, USER_STACK_SIZE};
@@ -25,6 +26,9 @@ pub fn sys_prlimit64(
     if pid != 0 {
         return Err(Error::new(Errno::EINVAL));
     }
+    if !(0..=15).contains(&resource) {
+        return Err(Error::new(Errno::EINVAL));
+    }
 
     debug!(
         "[SYS_PRLIMIT64] pid: {}, resource: {}, new_limit: {:#x}, old_limit: {:#x}",
@@ -38,13 +42,7 @@ pub fn sys_prlimit64(
     };
 
     if old_limit != 0 {
-        current_process
-            .memory_space()
-            .vm_space()
-            .writer(old_limit, core::mem::size_of::<RLimit64>())
-            .unwrap()
-            .write_val(&rlim)
-            .unwrap();
+        crate::syscall::vfs::copy_to_user(current_process, old_limit, rlim.as_bytes())?;
     }
 
     Ok(SyscallReturn(0))

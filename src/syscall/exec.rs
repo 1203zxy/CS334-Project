@@ -85,7 +85,7 @@ pub fn sys_execve(
             }
             process.fs.cred.check(node.as_ref(), 1)?;
             let size = node.size()?;
-            if size == 0 || size > 16 * 1024 * 1024 {
+            if size == 0 || size > 64 * 1024 * 1024 {
                 return Err(Error::new(Errno::ENOEXEC));
             }
             let mut raw = Vec::new();

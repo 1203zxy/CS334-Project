@@ -25,18 +25,29 @@ fn next_random() -> u64 {
     x ^ (x >> 29)
 }
 
-pub fn sys_getrandom(buf: Vaddr, len: usize, _flags: usize, proc: &Arc<Process>) -> Result<SyscallReturn> {
-    let mut data = vec![0u8; len];
-    let mut offset = 0;
-    while offset < len {
-        let word = next_random();
-        let bytes = word.to_le_bytes();
-        let take = (len - offset).min(8);
-        data[offset..offset + take].copy_from_slice(&bytes[..take]);
-        offset += take;
+pub fn sys_getrandom(buf: Vaddr, len: usize, flags: usize, proc: &Arc<Process>) -> Result<SyscallReturn> {
+    // GRND_NONBLOCK | GRND_RANDOM | GRND_INSECURE
+    if flags & !0x7 != 0 || len > isize::MAX as usize {
+        return Err(Error::new(Errno::EINVAL));
     }
-    if !data.is_empty() {
-        crate::syscall::vfs::copy_to_user(proc, buf, &data)?;
+    // Fill and copy in bounded chunks so a huge length cannot force a
+    // corresponding kernel allocation.
+    let mut offset = 0usize;
+    let mut data = [0u8; 256];
+    while offset < len {
+        let take = (len - offset).min(data.len());
+        let mut filled = 0usize;
+        while filled < take {
+            let bytes = next_random().to_le_bytes();
+            let n = (take - filled).min(bytes.len());
+            data[filled..filled + n].copy_from_slice(&bytes[..n]);
+            filled += n;
+        }
+        let address = buf
+            .checked_add(offset)
+            .ok_or_else(|| Error::new(Errno::EFAULT))?;
+        crate::syscall::vfs::copy_to_user(proc, address, &data[..take])?;
+        offset += take;
     }
     Ok(SyscallReturn(len as isize))
 }
@@ -160,6 +171,59 @@ pub fn sys_clock_nanosleep(
     sys_nanosleep(req, rem, proc)
 }
 
+/// Minimal Linux-style semantics for the identity-changing syscalls.
+///
+/// The course process model keeps a single real/effective UID and GID and
+/// does not implement saved IDs or capabilities.  A caller may therefore
+/// "set" an ID only if it already matches the current one; attempts to switch
+/// to another user fail with EPERM instead of silently claiming success.
+/// `setfsuid`/`setfsgid` always return the previous ID, as Linux does when the
+/// change is not permitted.
+pub fn sys_set_id(
+    n: usize,
+    args: &[usize; 6],
+    proc: &Arc<Process>,
+) -> Result<SyscallReturn> {
+    let uid = proc.fs.cred.uid;
+    let gid = proc.fs.cred.gid;
+    let parse = |value: usize| -> Result<Option<u32>> {
+        if value > u32::MAX as usize {
+            return Err(Error::new(Errno::EINVAL));
+        }
+        let id = value as u32;
+        Ok((id != u32::MAX).then_some(id))
+    };
+    match n {
+        151 => Ok(SyscallReturn(uid as isize)),
+        152 => Ok(SyscallReturn(gid as isize)),
+        143 | 144 | 145 | 146 | 147 | 149 => {
+            let (current, requested) = match n {
+                143 => {
+                    let real = parse(args[0])?;
+                    let effective = parse(args[1])?;
+                    (gid, [real, effective])
+                }
+                144 => (gid, [parse(args[0])?, None]),
+                145 => {
+                    let real = parse(args[0])?;
+                    let effective = parse(args[1])?;
+                    (uid, [real, effective])
+                }
+                146 => (uid, [Some(parse(args[0])?.ok_or_else(|| Error::new(Errno::EINVAL))?), None]),
+                147 => (uid, [Some(parse(args[0])?.ok_or_else(|| Error::new(Errno::EINVAL))?), None]),
+                149 => (gid, [Some(parse(args[0])?.ok_or_else(|| Error::new(Errno::EINVAL))?), None]),
+                _ => unreachable!(),
+            };
+            for id in requested.into_iter().flatten() {
+                if id != current {
+                    return Err(Error::new(Errno::EPERM));
+                }
+            }
+            Ok(SyscallReturn(0))
+        }
+        _ => Err(Error::new(Errno::ENOSYS)),
+    }
+}
 pub fn sys_noop() -> Result<SyscallReturn> {
     Ok(SyscallReturn(0))
 }
